@@ -10,6 +10,9 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
@@ -227,14 +230,38 @@ public final class VoxelTreeBuilder {
             }
             buf.flip();
 
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
-            if (texHeight != allocatedTexHeight) {
-                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8,
-                        TEX_WIDTH, texHeight, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
-                allocatedTexHeight = texHeight;
-            } else {
+            // Save and reset pixel unpack state so dirty Minecraft/Sodium NativeImage unpack params
+            // (ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / PBO) can never cause an OOB read in libGLES_mali.so
+            int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+            int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+            int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+            int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+            int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+            int prevActiveTex = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            try {
+                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
+
+                GL13.glActiveTexture(GL13.GL_TEXTURE0);
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
+                if (texHeight > allocatedTexHeight) {
+                    int allocH = Math.max(texHeight, 256);
+                    GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8,
+                            TEX_WIDTH, allocH, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
+                    allocatedTexHeight = allocH;
+                }
                 GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0,
                         TEX_WIDTH, texHeight, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
+            } finally {
+                GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+                GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
+                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevPbo);
+                GL13.glActiveTexture(prevActiveTex);
             }
             gpuDirty = false;
         } finally {

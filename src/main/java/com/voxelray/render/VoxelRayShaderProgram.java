@@ -4,6 +4,7 @@ import com.voxelray.VoxelRayMod;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL30;
 
 /**
@@ -13,11 +14,11 @@ import org.lwjgl.opengl.GL30;
 public final class VoxelRayShaderProgram {
     private static final String FULLSCREEN_VERT = """
             #version 330 core
+            layout(location = 0) in vec2 aPos;
             out vec2 vUv;
             void main() {
-                vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-                vUv = pos * 0.5 + 0.5;
-                gl_Position = vec4(pos, 0.0, 1.0);
+                vUv = aPos * 0.5 + 0.5;
+                gl_Position = vec4(aPos, 0.0, 1.0);
             }
             """;
 
@@ -227,11 +228,13 @@ public final class VoxelRayShaderProgram {
             """;
 
     private int emptyVao = 0;
+    private int quadVbo = 0;
     private int rayProgram = 0;
     private int compositeProgram = 0;
 
     private int shadowFbo = 0;
     private int shadowTex = 0;
+    private int sceneCopyFbo = 0;
     private int sceneCopyTex = 0;
     private int cachedWidth = -1;
     private int cachedHeight = -1;
@@ -241,6 +244,18 @@ public final class VoxelRayShaderProgram {
     public void ensureInitialized(int width, int height, int downscale) {
         if (emptyVao == 0) {
             emptyVao = GL30.glGenVertexArrays();
+            quadVbo = GL15.glGenBuffers();
+            GL30.glBindVertexArray(emptyVao);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, quadVbo);
+            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, new float[]{
+                    -1.0f, -1.0f,
+                     3.0f, -1.0f,
+                    -1.0f,  3.0f
+            }, GL15.GL_STATIC_DRAW);
+            GL20.glEnableVertexAttribArray(0);
+            GL20.glVertexAttribPointer(0, 2, GL11.GL_FLOAT, false, 0, 0L);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+            GL30.glBindVertexArray(0);
         }
         if (rayProgram == 0) {
             rayProgram = linkProgram(FULLSCREEN_VERT, RAY_SHADOW_FRAG);
@@ -253,6 +268,7 @@ public final class VoxelRayShaderProgram {
         int sh = Math.max(1, (height + downscale - 1) / downscale);
 
         if (width != cachedWidth || height != cachedHeight) {
+            if (sceneCopyFbo != 0) GL30.glDeleteFramebuffers(sceneCopyFbo);
             if (sceneCopyTex != 0) GL11.glDeleteTextures(sceneCopyTex);
             sceneCopyTex = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, sceneCopyTex);
@@ -262,6 +278,13 @@ public final class VoxelRayShaderProgram {
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+
+            sceneCopyFbo = GL30.glGenFramebuffers();
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, sceneCopyFbo);
+            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                    GL11.GL_TEXTURE_2D, sceneCopyTex, 0);
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+
             cachedWidth = width;
             cachedHeight = height;
         }
@@ -296,6 +319,7 @@ public final class VoxelRayShaderProgram {
     public int getCompositeProgram() { return compositeProgram; }
     public int getShadowFbo() { return shadowFbo; }
     public int getShadowTex() { return shadowTex; }
+    public int getSceneCopyFbo() { return sceneCopyFbo; }
     public int getSceneCopyTex() { return sceneCopyTex; }
     public int getShadowWidth() { return cachedShadowW; }
     public int getShadowHeight() { return cachedShadowH; }
@@ -336,10 +360,12 @@ public final class VoxelRayShaderProgram {
 
     public void destroy() {
         if (emptyVao != 0) { GL30.glDeleteVertexArrays(emptyVao); emptyVao = 0; }
+        if (quadVbo != 0) { GL15.glDeleteBuffers(quadVbo); quadVbo = 0; }
         if (rayProgram != 0) { GL20.glDeleteProgram(rayProgram); rayProgram = 0; }
         if (compositeProgram != 0) { GL20.glDeleteProgram(compositeProgram); compositeProgram = 0; }
         if (shadowFbo != 0) { GL30.glDeleteFramebuffers(shadowFbo); shadowFbo = 0; }
         if (shadowTex != 0) { GL11.glDeleteTextures(shadowTex); shadowTex = 0; }
+        if (sceneCopyFbo != 0) { GL30.glDeleteFramebuffers(sceneCopyFbo); sceneCopyFbo = 0; }
         if (sceneCopyTex != 0) { GL11.glDeleteTextures(sceneCopyTex); sceneCopyTex = 0; }
         cachedWidth = cachedHeight = cachedShadowW = cachedShadowH = -1;
     }

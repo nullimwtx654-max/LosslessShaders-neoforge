@@ -92,16 +92,19 @@ public final class VoxelRayRenderer {
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
         boolean depthWasEnabled = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
         boolean blendWasEnabled = GL11.glIsEnabled(GL11.GL_BLEND);
+        boolean cullWasEnabled = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+        boolean scissorWasEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
 
         GL11.glDisable(GL11.GL_DEPTH_TEST);
         GL11.glDisable(GL11.GL_BLEND);
+        GL11.glDisable(GL11.GL_CULL_FACE);
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GL11.glDepthMask(false);
 
-        // 1. Copy current scene color so composite pass can read it safely
-        GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getSceneCopyTex());
+        // 1. Blit current scene color to offscreen FBO (avoids glCopyTexSubImage2D format conversion on OpenLTW)
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainTarget.frameBufferId);
-        GL11.glCopyTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, SHADERS.getSceneCopyFbo());
+        GL30.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
 
         // Compute sun direction from celestial angle
         float sunAngle = level.getSunAngle(event.getPartialTick().getGameTimeDeltaPartialTick(true));
@@ -216,6 +219,8 @@ public final class VoxelRayRenderer {
         GL11.glDepthMask(true);
         if (depthWasEnabled) GL11.glEnable(GL11.GL_DEPTH_TEST);
         if (blendWasEnabled) GL11.glEnable(GL11.GL_BLEND);
+        if (cullWasEnabled) GL11.glEnable(GL11.GL_CULL_FACE);
+        if (scissorWasEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
     }
 
     @SubscribeEvent
