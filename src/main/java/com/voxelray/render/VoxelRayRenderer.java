@@ -168,6 +168,10 @@ public final class VoxelRayRenderer {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, voxelTexId);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_VoxelTree"), 1);
 
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getPlayerSilhouetteTex());
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerSilhouette"), 2);
+
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer matBuf = stack.mallocFloat(16);
             invProjView.get(matBuf);
@@ -176,10 +180,13 @@ public final class VoxelRayRenderer {
 
         GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_CameraPos"),
                 (float) camPos.x, (float) camPos.y, (float) camPos.z);
+        GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunDir"), sunDirX, sunDirY, sunDirZ);
         GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunPos"),
                 (float) camPos.x + sunDirX * 512.0f,
                 (float) camPos.y + sunDirY * 512.0f,
                 (float) camPos.z + sunDirZ * 512.0f);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_WorldSpaceSun"),
+                VoxelRayConfig.CLIENT.worldSpaceSun.get() ? 1 : 0);
         GL20.glUniform3i(GL20.glGetUniformLocation(rayProg, "u_GridMinBlock"),
                 TREE_BUILDER.getGridMinBlockX(),
                 TREE_BUILDER.getGridMinBlockY(),
@@ -188,49 +195,40 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_MaxSteps"), VoxelRayConfig.CLIENT.maxRaySteps.get());
 
-        // Optional 50-ray player character shadow (fires 50 rays across the player's body opposite the sun)
+        // Pixel-center-anchored player character silhouette shadow (rotated with player body yaw)
         boolean playerShadowOn = VoxelRayConfig.CLIENT.enablePlayerShadow.get() && mc.player != null;
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnablePlayerShadow"), playerShadowOn ? 1 : 0);
         if (playerShadowOn) {
-            AABB pBox = mc.player.getBoundingBox();
-            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerBoxMin"),
-                    (float) pBox.minX, (float) pBox.minY, (float) pBox.minZ);
-            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerBoxMax"),
-                    (float) pBox.maxX, (float) pBox.maxY, (float) pBox.maxZ);
+            Vec3 pPos = mc.player.getPosition(partialTick);
+            float bodyYawRad = (float) Math.toRadians(Mth.rotLerp(partialTick, mc.player.yBodyRotO, mc.player.yBodyRot));
+            // Minecraft yaw: forward = (-sin(yaw), 0, cos(yaw)), right = (-cos(yaw), 0, -sin(yaw))
+            float fwdX = -Mth.sin(bodyYawRad);
+            float fwdZ = Mth.cos(bodyYawRad);
+            float rightX = -Mth.cos(bodyYawRad);
+            float rightZ = -Mth.sin(bodyYawRad);
 
-            float[] hits = new float[50 * 3];
-            int hitCount = 0;
-            // 5 vertical slices (feet -> legs -> torso -> shoulders -> head) x 10 body points = 50 rays
-            double oppX = -sunDirX * 24.0;
-            double oppY = -sunDirY * 24.0;
-            double oppZ = -sunDirZ * 24.0;
-            double bx = pBox.maxX - pBox.minX;
-            double by = pBox.maxY - pBox.minY;
-            double bz = pBox.maxZ - pBox.minZ;
-            for (int iy = 0; iy < 5; iy++) {
-                double py = pBox.minY + by * ((iy + 0.5) / 5.0);
-                for (int ip = 0; ip < 10; ip++) {
-                    double fx = (ip < 5) ? ((ip + 0.5) / 5.0) : ((ip - 5 + 0.5) / 5.0);
-                    double fz = (ip < 5) ? 0.28 : 0.72;
-                    Vec3 start = new Vec3(pBox.minX + bx * fx, py, pBox.minZ + bz * fz);
-                    Vec3 end = start.add(oppX, oppY, oppZ);
-                    BlockHitResult res = level.clip(new ClipContext(
-                            start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
-                    if (res.getType() == HitResult.Type.BLOCK && hitCount < 50) {
-                        Vec3 loc = res.getLocation();
-                        hits[hitCount * 3] = (float) loc.x;
-                        hits[hitCount * 3 + 1] = (float) loc.y;
-                        hits[hitCount * 3 + 2] = (float) loc.z;
-                        hitCount++;
-                    }
-                }
-            }
-            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerHitCount"), hitCount);
-            if (hitCount > 0) {
-                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_PlayerHitPoints"), hits);
-            }
-        } else {
-            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerHitCount"), 0);
+            float pHeight = mc.player.getBbHeight();
+            float pWidth = 1.0f; // Full arm-to-arm Steve silhouette width (16px = 1.0 block)
+            int detailTier = VoxelRayConfig.CLIENT.playerShadowDetail.get();
+            float detailW = switch (detailTier) {
+                case 0 -> 12.0f;
+                case 1 -> 20.0f;
+                case 2 -> 30.0f;
+                default -> 45.0f;
+            };
+            float detailH = switch (detailTier) {
+                case 0 -> 16.0f;
+                case 1 -> 28.0f;
+                case 2 -> 40.0f;
+                default -> 60.0f;
+            };
+
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerFoot"),
+                    (float) pPos.x, (float) pPos.y, (float) pPos.z);
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerRight"), rightX, 0.0f, rightZ);
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerFwd"), fwdX, 0.0f, fwdZ);
+            GL20.glUniform2f(GL20.glGetUniformLocation(rayProg, "u_PlayerSize"), pWidth, pHeight);
+            GL20.glUniform2f(GL20.glGetUniformLocation(rayProg, "u_PlayerDetailSize"), detailW, detailH);
         }
 
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
@@ -293,8 +291,9 @@ public final class VoxelRayRenderer {
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunWarmth"),
                 VoxelRayConfig.CLIENT.sunWarmth.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_DayFactor"), dayFactor);
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_MorningFactor"), morningFactor);
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunsetFactor"), sunsetFactor);
+        float tintMult = VoxelRayConfig.CLIENT.timeTintIntensity.get().floatValue();
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_MorningFactor"), morningFactor * tintMult);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunsetFactor"), sunsetFactor * tintMult);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAces"),
                 VoxelRayConfig.CLIENT.enableAcesTonemap.get() ? 1 : 0);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Exposure"),
@@ -347,7 +346,14 @@ public final class VoxelRayRenderer {
                             boolean next = !VoxelRayConfig.CLIENT.enablePlayerShadow.get();
                             VoxelRayConfig.CLIENT.enablePlayerShadow.set(next);
                             VoxelRayConfig.CLIENT_SPEC.save();
-                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay 50-ray player shadow " + (next ? "enabled" : "disabled")), false);
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay player silhouette shadow " + (next ? "enabled" : "disabled")), false);
+                            return 1;
+                        }))
+                        .then(Commands.literal("sunmode").executes(ctx -> {
+                            boolean next = !VoxelRayConfig.CLIENT.worldSpaceSun.get();
+                            VoxelRayConfig.CLIENT.worldSpaceSun.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay sun mode: " + (next ? "Time-Locked (Fixed)" : "Sky-Dome (Local)")), false);
                             return 1;
                         }))
                         .then(Commands.literal("status").executes(ctx -> {
