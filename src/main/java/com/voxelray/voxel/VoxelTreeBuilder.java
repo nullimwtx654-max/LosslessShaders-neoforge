@@ -13,7 +13,8 @@ import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
-import java.nio.IntBuffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
 /**
@@ -192,17 +193,21 @@ public final class VoxelTreeBuilder {
             }
         }
 
-        int texHeight = Math.max(1, (totalEntries + TEX_WIDTH - 1) / TEX_WIDTH);
-        int bufferCapacity = texHeight * TEX_WIDTH * 2;
-        IntBuffer buf = MemoryUtil.memAllocInt(bufferCapacity);
+        // Pack each 64-bit node as 2 adjacent GL_RGBA8 texels (8 bytes total) so OpenLTW/GLES
+        // never needs integer texture format conversion.
+        int totalTexels = totalEntries * 2;
+        int texHeight = Math.max(1, (totalTexels + TEX_WIDTH - 1) / TEX_WIDTH);
+        int byteCapacity = texHeight * TEX_WIDTH * 4;
+        ByteBuffer buf = MemoryUtil.memAlloc(byteCapacity);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
         try {
             // Fill directory
             int cursor = totalSections;
             for (int i = 0; i < totalSections; i++) {
                 if (sectionCoarse[i] == null || sectionLeaves[i] == null) {
-                    buf.put(EMPTY_SECTION).put(0);
+                    buf.putInt(EMPTY_SECTION).putInt(0);
                 } else {
-                    buf.put(cursor).put(0);
+                    buf.putInt(cursor).putInt(0);
                     cursor += 1 + sectionLeaves[i].length;
                 }
             }
@@ -218,18 +223,18 @@ public final class VoxelTreeBuilder {
                 }
             }
             while (buf.hasRemaining()) {
-                buf.put(0);
+                buf.put((byte) 0);
             }
             buf.flip();
 
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
             if (texHeight != allocatedTexHeight) {
-                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_RG32UI,
-                        TEX_WIDTH, texHeight, 0, GL30.GL_RG_INTEGER, GL11.GL_UNSIGNED_INT, buf);
+                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8,
+                        TEX_WIDTH, texHeight, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
                 allocatedTexHeight = texHeight;
             } else {
                 GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0,
-                        TEX_WIDTH, texHeight, GL30.GL_RG_INTEGER, GL11.GL_UNSIGNED_INT, buf);
+                        TEX_WIDTH, texHeight, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
             }
             gpuDirty = false;
         } finally {
@@ -238,9 +243,9 @@ public final class VoxelTreeBuilder {
         return glTextureId;
     }
 
-    private static void putU64(IntBuffer buf, long val) {
-        buf.put((int) (val & 0xFFFFFFFFL));
-        buf.put((int) ((val >>> 32) & 0xFFFFFFFFL));
+    private static void putU64(ByteBuffer buf, long val) {
+        buf.putInt((int) (val & 0xFFFFFFFFL));
+        buf.putInt((int) ((val >>> 32) & 0xFFFFFFFFL));
     }
 
     public int getGridMinBlockX() {

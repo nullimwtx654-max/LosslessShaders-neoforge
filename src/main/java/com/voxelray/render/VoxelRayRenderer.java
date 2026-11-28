@@ -98,6 +98,7 @@ public final class VoxelRayRenderer {
         GL11.glDepthMask(false);
 
         // 1. Copy current scene color so composite pass can read it safely
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getSceneCopyTex());
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainTarget.frameBufferId);
         GL11.glCopyTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
@@ -161,7 +162,13 @@ public final class VoxelRayRenderer {
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // 3. Bilateral upscale + color grading pass back into mainRenderTarget
+        // Unbind depth & voxel textures BEFORE binding mainTarget for write (prevents Mali feedback loop!)
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+
+        // 3. Soft upscale + color grading pass back into mainRenderTarget (no depth texture bound!)
         mainTarget.bindWrite(true);
         GL11.glViewport(0, 0, width, height);
 
@@ -173,12 +180,8 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_SceneColor"), 0);
 
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, mainTarget.getDepthTextureId());
-        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_SceneDepth"), 1);
-
-        GL13.glActiveTexture(GL13.GL_TEXTURE2);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getShadowTex());
-        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_ShadowMask"), 2);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_ShadowMask"), 1);
 
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ShadowTexelSize"),
                 1.0f / SHADERS.getShadowWidth(), 1.0f / SHADERS.getShadowHeight());

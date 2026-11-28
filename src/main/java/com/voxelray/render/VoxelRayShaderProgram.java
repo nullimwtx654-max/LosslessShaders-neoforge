@@ -7,8 +7,8 @@ import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 
 /**
- * Manages the GLSL 330 core shader programs, 1/3-res shadow FBO, and full-res scene copy
- * texture for VoxelRay's native NeoForge post-processing pipeline.
+ * Manages the GLSL 330 core shader programs, downscaled RGBA8 shadow FBO, and full-res scene copy
+ * texture for VoxelRay's native NeoForge post-processing pipeline (OpenLTW / Mali-G615 safe).
  */
 public final class VoxelRayShaderProgram {
     private static final String FULLSCREEN_VERT = """
@@ -24,10 +24,10 @@ public final class VoxelRayShaderProgram {
     private static final String RAY_SHADOW_FRAG = """
             #version 330 core
             in vec2 vUv;
-            out float outShadow;
+            out vec4 outShadow;
 
             uniform sampler2D u_SceneDepth;
-            uniform usampler2D u_VoxelTree;
+            uniform sampler2D u_VoxelTree;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
             uniform vec3 u_SunDir;
@@ -36,8 +36,15 @@ public final class VoxelRayShaderProgram {
             uniform int u_SectionHeight;
             uniform int u_MaxSteps;
 
+            uint fetchU32(int idx32) {
+                vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
+                uvec4 b = uvec4(t * 255.0 + 0.5);
+                return b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
+            }
+
             uvec2 fetchNode(int index) {
-                return texelFetch(u_VoxelTree, ivec2(index & 2047, index >> 11), 0).xy;
+                int base = index << 1;
+                return uvec2(fetchU32(base), fetchU32(base + 1));
             }
 
             bool testBit64(uvec2 mask, int bit) {
@@ -97,7 +104,8 @@ public final class VoxelRayShaderProgram {
             void main() {
                 float depth = texture(u_SceneDepth, vUv).r;
                 if (depth >= 0.9999) {
-                    outShadow = 1.0;
+                    // Sky pixel: shadow=1.0, isGround=0.0
+                    outShadow = vec4(1.0, 0.0, 1.0, 1.0);
                     return;
                 }
 
@@ -108,8 +116,8 @@ public final class VoxelRayShaderProgram {
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
                 vec3 dir = normalize(u_SunDir);
 
-                // Bias slightly along sun direction to avoid self-shadowing
-                vec3 rayPos = worldPos + dir * 0.45;
+                // Bias slightly along sun direction + up to avoid self-shadowing
+                vec3 rayPos = worldPos + dir * 0.65 + vec3(0.0, 0.08, 0.0);
                 vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
 
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
@@ -121,13 +129,14 @@ public final class VoxelRayShaderProgram {
                 vec3 tMax = (nextBoundary - rayPos) * invDir;
                 vec3 tDelta = abs(invDir);
 
+                float shadowVal = 1.0;
                 for (int i = 0; i < u_MaxSteps; i++) {
                     if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
                         break;
                     }
                     if (isVoxelOccupied(cell)) {
-                        outShadow = 0.0;
-                        return;
+                        shadowVal = 0.0;
+                        break;
                     }
                     if (tMax.x < tMax.y && tMax.x < tMax.z) {
                         cell.x += stepDir.x;
@@ -140,7 +149,8 @@ public final class VoxelRayShaderProgram {
                         tMax.z += tDelta.z;
                     }
                 }
-                outShadow = 1.0;
+                // r = shadow, g = isGround (1.0), b = normalized depth for soft edge filtering
+                outShadow = vec4(shadowVal, 1.0, clamp(depth, 0.0, 1.0), 1.0);
             }
             """;
 
@@ -150,7 +160,6 @@ public final class VoxelRayShaderProgram {
             out vec4 fragColor;
 
             uniform sampler2D u_SceneColor;
-            uniform sampler2D u_SceneDepth;
             uniform sampler2D u_ShadowMask;
             uniform vec2 u_ShadowTexelSize;
 
@@ -170,11 +179,11 @@ public final class VoxelRayShaderProgram {
 
             void main() {
                 vec4 scene = texture(u_SceneColor, vUv);
-                float depth = texture(u_SceneDepth, vUv).r;
+                vec4 centerMask = texture(u_ShadowMask, vUv);
                 vec3 color = scene.rgb;
 
-                // Depth-aware bilateral upscale of 1/3-res shadow mask (skips sky)
-                if (depth < 0.9999 && u_ShadowStrength > 0.001) {
+                // Soft 4-tap upscale of shadow mask without sampling mainTarget depth (avoids Mali FBO feedback loop)
+                if (centerMask.g > 0.5 && u_ShadowStrength > 0.001) {
                     vec2 offsets[4] = vec2[4](
                         vec2(-0.5, -0.5), vec2(0.5, -0.5),
                         vec2(-0.5,  0.5), vec2(0.5,  0.5)
@@ -183,13 +192,12 @@ public final class VoxelRayShaderProgram {
                     float sumS = 0.0;
                     for (int i = 0; i < 4; i++) {
                         vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
-                        float s = texture(u_ShadowMask, suv).r;
-                        float sd = texture(u_SceneDepth, suv).r;
-                        float w = exp(-abs(depth - sd) * 1800.0);
-                        sumS += s * w;
+                        vec4 m = texture(u_ShadowMask, suv);
+                        float w = m.g * exp(-abs(centerMask.b - m.b) * 180.0);
+                        sumS += m.r * w;
                         sumW += w;
                     }
-                    float shadow = (sumW > 0.0001) ? (sumS / sumW) : texture(u_ShadowMask, vUv).r;
+                    float shadow = (sumW > 0.0001) ? (sumS / sumW) : centerMask.r;
                     float effectiveShadow = mix(1.0, shadow, u_DayFactor);
 
                     vec3 shaded = color * u_ShadowTint * (1.0 - u_ShadowStrength);
@@ -264,8 +272,9 @@ public final class VoxelRayShaderProgram {
 
             shadowTex = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, shadowTex);
-            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_R8, sw, sh, 0,
-                    GL11.GL_RED, GL11.GL_UNSIGNED_BYTE, 0L);
+            // Use universal GL_RGBA8 instead of GL_R8 to avoid OpenLTW format conversion issues
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, sw, sh, 0,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
