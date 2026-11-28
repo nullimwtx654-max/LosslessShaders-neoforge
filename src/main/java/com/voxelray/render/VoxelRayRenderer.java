@@ -127,6 +127,10 @@ public final class VoxelRayRenderer {
         GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
 
         int rayProg = SHADERS.getRayProgram();
+        int compProgCheck = SHADERS.getCompositeProgram();
+        if (rayProg == 0 || compProgCheck == 0) {
+            return;
+        }
         GL20.glUseProgram(rayProg);
 
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
