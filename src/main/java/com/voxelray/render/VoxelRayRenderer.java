@@ -1,6 +1,7 @@
 package com.voxelray.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
 import com.voxelray.voxel.VoxelTreeBuilder;
@@ -10,6 +11,10 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
@@ -183,6 +188,51 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_MaxSteps"), VoxelRayConfig.CLIENT.maxRaySteps.get());
 
+        // Optional 50-ray player character shadow (fires 50 rays across the player's body opposite the sun)
+        boolean playerShadowOn = VoxelRayConfig.CLIENT.enablePlayerShadow.get() && mc.player != null;
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnablePlayerShadow"), playerShadowOn ? 1 : 0);
+        if (playerShadowOn) {
+            AABB pBox = mc.player.getBoundingBox();
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerBoxMin"),
+                    (float) pBox.minX, (float) pBox.minY, (float) pBox.minZ);
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerBoxMax"),
+                    (float) pBox.maxX, (float) pBox.maxY, (float) pBox.maxZ);
+
+            float[] hits = new float[50 * 3];
+            int hitCount = 0;
+            // 5 vertical slices (feet -> legs -> torso -> shoulders -> head) x 10 body points = 50 rays
+            double oppX = -sunDirX * 24.0;
+            double oppY = -sunDirY * 24.0;
+            double oppZ = -sunDirZ * 24.0;
+            double bx = pBox.maxX - pBox.minX;
+            double by = pBox.maxY - pBox.minY;
+            double bz = pBox.maxZ - pBox.minZ;
+            for (int iy = 0; iy < 5; iy++) {
+                double py = pBox.minY + by * ((iy + 0.5) / 5.0);
+                for (int ip = 0; ip < 10; ip++) {
+                    double fx = (ip < 5) ? ((ip + 0.5) / 5.0) : ((ip - 5 + 0.5) / 5.0);
+                    double fz = (ip < 5) ? 0.28 : 0.72;
+                    Vec3 start = new Vec3(pBox.minX + bx * fx, py, pBox.minZ + bz * fz);
+                    Vec3 end = start.add(oppX, oppY, oppZ);
+                    BlockHitResult res = level.clip(new ClipContext(
+                            start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
+                    if (res.getType() == HitResult.Type.BLOCK && hitCount < 50) {
+                        Vec3 loc = res.getLocation();
+                        hits[hitCount * 3] = (float) loc.x;
+                        hits[hitCount * 3 + 1] = (float) loc.y;
+                        hits[hitCount * 3 + 2] = (float) loc.z;
+                        hitCount++;
+                    }
+                }
+            }
+            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerHitCount"), hitCount);
+            if (hitCount > 0) {
+                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_PlayerHitPoints"), hits);
+            }
+        } else {
+            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerHitCount"), 0);
+        }
+
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
@@ -283,6 +333,21 @@ public final class VoxelRayRenderer {
                         .then(Commands.literal("rebuild").executes(ctx -> {
                             TREE_BUILDER.invalidateAll();
                             ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay 64-tree rebuilt."), false);
+                            return 1;
+                        }))
+                        .then(Commands.literal("resolution")
+                                .then(Commands.argument("pixels", IntegerArgumentType.integer(1, 4)).executes(ctx -> {
+                                    int px = IntegerArgumentType.getInteger(ctx, "pixels");
+                                    VoxelRayConfig.CLIENT.downscaleFactor.set(px);
+                                    VoxelRayConfig.CLIENT_SPEC.save();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay ray resolution set to " + px + "x" + px + " pixels per ray."), false);
+                                    return 1;
+                                })))
+                        .then(Commands.literal("playershadow").executes(ctx -> {
+                            boolean next = !VoxelRayConfig.CLIENT.enablePlayerShadow.get();
+                            VoxelRayConfig.CLIENT.enablePlayerShadow.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay 50-ray player shadow " + (next ? "enabled" : "disabled")), false);
                             return 1;
                         }))
                         .then(Commands.literal("status").executes(ctx -> {

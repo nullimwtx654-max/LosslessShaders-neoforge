@@ -25,6 +25,7 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.IntValue voxelChunkRadius;
         public final ModConfigSpec.IntValue downscaleFactor;
         public final ModConfigSpec.IntValue maxRaySteps;
+        public final ModConfigSpec.BooleanValue enablePlayerShadow;
 
         public final ModConfigSpec.DoubleValue shadowStrength;
         public final ModConfigSpec.DoubleValue shadowTintR;
@@ -47,31 +48,34 @@ public final class VoxelRayConfig {
                     .comment("Chunk radius around the player to index into the 64-tree (default 6 = 13x13 chunks).")
                     .defineInRange("voxelChunkRadius", 6, 3, 10);
             downscaleFactor = builder
-                    .comment("Screen pixel block size for shadow raymarching (3 = 3x3 blocks = 1/9th rays).")
+                    .comment("Pixels per ray: 1 = 1x1 (full), 2 = 2x2 (1/4), 3 = 3x3 (1/9), 4 = 4x4 (1/16).")
                     .defineInRange("downscaleFactor", 3, 1, 4);
             maxRaySteps = builder
                     .comment("Maximum 64-tree DDA steps per ray.")
                     .defineInRange("maxRaySteps", 48, 16, 96);
+            enablePlayerShadow = builder
+                    .comment("Fire 50 rays across the player character opposite the sun to cast a player shadow.")
+                    .define("enablePlayerShadow", true);
             builder.pop();
 
             builder.push("color_tuning");
             shadowStrength = builder
-                    .comment("How dark raytraced shadows are (0.0 = off, 0.55 = natural, 0.8 = dramatic).")
-                    .defineInRange("shadowStrength", 0.52, 0.0, 0.90);
-            shadowTintR = builder.defineInRange("shadowTintR", 0.62, 0.2, 1.2);
-            shadowTintG = builder.defineInRange("shadowTintG", 0.72, 0.2, 1.2);
+                    .comment("Non-stackable shadow darkening strength (default 0.39, 25% lighter than 0.52).")
+                    .defineInRange("shadowStrength", 0.39, 0.0, 0.80);
+            shadowTintR = builder.defineInRange("shadowTintR", 0.72, 0.2, 1.2);
+            shadowTintG = builder.defineInRange("shadowTintG", 0.80, 0.2, 1.2);
             shadowTintB = builder.defineInRange("shadowTintB", 0.96, 0.2, 1.4);
             sunWarmth = builder
-                    .comment("Warm sunlight boost on lit surfaces, stronger during golden hour.")
+                    .comment("Warm sunlight boost on lit surfaces, stronger during sunrise/sunset.")
                     .defineInRange("sunWarmth", 0.16, 0.0, 0.60);
 
             enableAcesTonemap = builder
-                    .comment("Apply ACES filmic tone mapping for crisp highlights and rich shadows.")
+                    .comment("Apply ACES filmic tone mapping for crisp highlights and natural shadows.")
                     .define("enableAcesTonemap", true);
-            exposure = builder.defineInRange("exposure", 1.08, 0.5, 2.0);
-            contrast = builder.defineInRange("contrast", 1.06, 0.7, 1.5);
-            saturation = builder.defineInRange("saturation", 1.10, 0.5, 1.6);
-            vibrance = builder.defineInRange("vibrance", 0.22, 0.0, 0.8);
+            exposure = builder.defineInRange("exposure", 1.06, 0.5, 2.0);
+            contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
+            saturation = builder.defineInRange("saturation", 1.08, 0.5, 1.6);
+            vibrance = builder.defineInRange("vibrance", 0.18, 0.0, 0.8);
             builder.pop();
         }
     }

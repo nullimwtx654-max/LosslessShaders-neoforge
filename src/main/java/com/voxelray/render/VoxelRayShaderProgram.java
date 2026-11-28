@@ -36,6 +36,22 @@ public final class VoxelRayShaderProgram {
             uniform int u_GridDiameter;
             uniform int u_SectionHeight;
             uniform int u_MaxSteps;
+            uniform int u_EnablePlayerShadow;
+            uniform int u_PlayerHitCount;
+            uniform vec3 u_PlayerHitPoints[50];
+            uniform vec3 u_PlayerBoxMin;
+            uniform vec3 u_PlayerBoxMax;
+
+            bool intersectPlayerBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
+                vec3 inv = 1.0 / mix(rd, vec3(1e-5), lessThan(abs(rd), vec3(1e-5)));
+                vec3 t0 = (bmin - ro) * inv;
+                vec3 t1 = (bmax - ro) * inv;
+                vec3 tmin = min(t0, t1);
+                vec3 tmax = max(t0, t1);
+                float tNear = max(max(tmin.x, tmin.y), tmin.z);
+                float tFar = min(min(tmax.x, tmax.y), tmax.z);
+                return tFar >= max(tNear, 0.02) && tNear < 28.0;
+            }
 
             uint fetchU32(int idx32) {
                 vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
@@ -128,43 +144,62 @@ public final class VoxelRayShaderProgram {
 
                 // Per-pixel direction toward actual sky-dome sun position
                 vec3 dir = normalize(u_SunPos - worldPos);
+                float ndotl = dot(normal, dir);
 
-                // Push ray origin cleanly outside thin blocks (snow layers, slabs, carpets) to prevent black self-shadowing
-                ivec3 startCell = ivec3(floor(worldPos - normal * 0.05));
-                vec3 rayPos = worldPos + normal * 0.28 + dir * 0.45 + vec3(0.0, 0.10, 0.0);
-                vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
-
-                ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
-
-                // 3D DDA traversal through 64-tree
-                ivec3 cell = ivec3(floor(rayPos));
-                ivec3 stepDir = ivec3(sign(dir));
-                vec3 nextBoundary = vec3(cell + max(stepDir, ivec3(0)));
-                vec3 tMax = (nextBoundary - rayPos) * invDir;
-                vec3 tDelta = abs(invDir);
-
+                // Faces turned away from the sun ("dark/back sides") are naturally shadowed without ray leaks
                 float shadowVal = 1.0;
-                for (int i = 0; i < u_MaxSteps; i++) {
-                    if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
-                        break;
+                if (ndotl <= 0.04) {
+                    shadowVal = 0.0;
+                } else {
+                    // Tight normal-aligned bias so complex scenes & thin 1-block walls are never skipped
+                    ivec3 startCell = ivec3(floor(worldPos - normal * 0.04));
+                    vec3 rayPos = worldPos + normal * 0.07 + dir * 0.07;
+                    vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
+
+                    ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
+
+                    // 3D DDA traversal through 64-tree
+                    ivec3 cell = ivec3(floor(rayPos));
+                    ivec3 stepDir = ivec3(sign(dir));
+                    vec3 nextBoundary = vec3(cell + max(stepDir, ivec3(0)));
+                    vec3 tMax = (nextBoundary - rayPos) * invDir;
+                    vec3 tDelta = abs(invDir);
+
+                    for (int i = 0; i < u_MaxSteps; i++) {
+                        if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
+                            break;
+                        }
+                        if ((i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
+                            shadowVal = 0.0;
+                            break;
+                        }
+                        if (tMax.x < tMax.y && tMax.x < tMax.z) {
+                            cell.x += stepDir.x;
+                            tMax.x += tDelta.x;
+                        } else if (tMax.y < tMax.z) {
+                            cell.y += stepDir.y;
+                            tMax.y += tDelta.y;
+                        } else {
+                            cell.z += stepDir.z;
+                            tMax.z += tDelta.z;
+                        }
                     }
-                    // Skip the originating surface block on the first step
-                    if ((i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
-                        shadowVal = 0.0;
-                        break;
-                    }
-                    if (tMax.x < tMax.y && tMax.x < tMax.z) {
-                        cell.x += stepDir.x;
-                        tMax.x += tDelta.x;
-                    } else if (tMax.y < tMax.z) {
-                        cell.y += stepDir.y;
-                        tMax.y += tDelta.y;
-                    } else {
-                        cell.z += stepDir.z;
-                        tMax.z += tDelta.z;
+
+                    // Non-stackable 50-ray player shadow (only evaluated if pixel isn't already shadowed)
+                    if (u_EnablePlayerShadow == 1 && shadowVal > 0.5) {
+                        for (int p = 0; p < u_PlayerHitCount; p++) {
+                            vec3 diff = worldPos - u_PlayerHitPoints[p];
+                            if (dot(diff, diff) < 0.095) {
+                                shadowVal = 0.0;
+                                break;
+                            }
+                        }
+                        if (shadowVal > 0.5 && intersectPlayerBox(rayPos, dir, u_PlayerBoxMin, u_PlayerBoxMax)) {
+                            shadowVal = 0.0;
+                        }
                     }
                 }
-                // r = shadow (0=shadowed, 1=lit), g = isWorldSurface (1=yes, 0=sky/hand), b = depth
+                // r = non-stackable shadow (0=shadowed, 1=lit), g = isWorldSurface (1=yes, 0=sky/hand), b = depth
                 outShadow = vec4(shadowVal, 1.0, clamp(depth, 0.0, 1.0), 1.0);
             }
             """;
@@ -238,7 +273,8 @@ public final class VoxelRayShaderProgram {
                 // Held items / hand / sky: skip shadow darkening and heavy hue shifting
                 if (centerMask.g > 0.5) {
                     float adaptEnable = texture(u_AdaptTex, vec2(0.5)).r;
-                    float effStrength = u_ShadowStrength * adaptEnable;
+                    // Strictly non-stackable darkening (25% lighter than prior baseline)
+                    float effStrength = clamp(u_ShadowStrength * 0.75 * adaptEnable, 0.0, 0.65);
 
                     vec2 offsets[4] = vec2[4](
                         vec2(-0.5, -0.5), vec2(0.5, -0.5),
@@ -256,9 +292,9 @@ public final class VoxelRayShaderProgram {
                     float shadow = (sumW > 0.0001) ? (sumS / sumW) : centerMask.r;
                     float litMask = mix(1.0, shadow, u_DayFactor);
 
-                    // Shadowed areas: clean, natural darkening (never crushed pitch black, removes morning/sunset tint)
-                    vec3 subtleShadowTint = mix(vec3(1.0), u_ShadowTint, 0.30);
-                    vec3 shaded = color * mix(vec3(1.0), subtleShadowTint * (1.0 - effStrength), 1.0);
+                    // Shadowed areas: single non-stackable darkening pass (removes morning/sunset tint, never stacks)
+                    vec3 subtleShadowTint = mix(vec3(1.0), u_ShadowTint, 0.22);
+                    vec3 shaded = color * subtleShadowTint * (1.0 - effStrength);
 
                     // Lit areas: gentle daylight warmth + early morning yellow tint + sunset orange tint
                     // (Hue-safe: avoids subtracting blue aggressively so water stays natural blue)

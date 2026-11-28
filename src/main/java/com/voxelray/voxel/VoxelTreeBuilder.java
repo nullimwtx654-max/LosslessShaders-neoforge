@@ -8,7 +8,10 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.TransparentBlock;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -161,37 +164,42 @@ public final class VoxelTreeBuilder {
             return false;
         }
         Block block = state.getBlock();
-        // Thin snow layers (1..5) should not self-shadow as full opaque cubes
+        // Thin snow layers (1..5) should never self-shadow as full cubes
         if (block instanceof SnowLayerBlock) {
             return state.getValue(SnowLayerBlock.LAYERS) >= 6;
         }
-        // Skip water, lava, glass, ice, and transparent blocks
+        // Skip transparent fluids, glass, ice, and carpets
         if (!state.getFluidState().isEmpty() && !state.canOcclude()) {
             return false;
         }
-        if (block instanceof TransparentBlock || block == Blocks.GLASS || block == Blocks.ICE) {
+        if (block instanceof TransparentBlock || block == Blocks.GLASS || block == Blocks.ICE
+                || state.is(BlockTags.WOOL_CARPETS)) {
             return false;
         }
-        // Standard full opaque blocks
+        // Tree canopies always cast shadows
+        if (state.is(BlockTags.LEAVES)) {
+            return true;
+        }
+        // Full opaque blocks
         if (state.canOcclude()) {
             return true;
         }
-        // Explicitly include leaves, slabs, stairs, fences, walls, doors, trapdoors, logs, planks, and solid furniture
-        if (state.is(BlockTags.LEAVES)
-                || state.is(BlockTags.SLABS)
-                || state.is(BlockTags.STAIRS)
-                || state.is(BlockTags.FENCES)
-                || state.is(BlockTags.WALLS)
-                || state.is(BlockTags.DOORS)
-                || state.is(BlockTags.TRAPDOORS)
-                || state.is(BlockTags.LOGS)
-                || state.is(BlockTags.PLANKS)) {
+        // Inspect actual VoxelShape collision geometry for complex blocks (stairs, slabs, fences, walls, doors, modded)
+        VoxelShape shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        if (shape.isEmpty()) {
+            return false;
+        }
+        AABB b = shape.bounds();
+        double dx = b.maxX - b.minX;
+        double dy = b.maxY - b.minY;
+        double dz = b.maxZ - b.minZ;
+        double vol = dx * dy * dz;
+        // Thin flat plates (pressure plates, lily pads, flat floor trapdoors) should not become 1x1x1 cubes;
+        // vertical structures (fences, walls, doors, pillars) and substantial blocks (slabs, stairs, chests) do cast shadows
+        if (dy >= 0.5 && (dx >= 0.18 || dz >= 0.18)) {
             return true;
         }
-        // Any other solid motion-blocking non-transparent block (chests, beds, anvils, modded solid blocks)
-        return state.blocksMotion()
-                && !state.is(BlockTags.IMPERMEABLE)
-                && !state.is(BlockTags.WOOL_CARPETS);
+        return vol >= 0.30;
     }
 
     private void buildSection(int idx, LevelChunkSection section) {
