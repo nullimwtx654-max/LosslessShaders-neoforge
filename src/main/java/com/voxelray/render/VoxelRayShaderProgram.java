@@ -3,13 +3,13 @@ package com.voxelray.render;
 import com.voxelray.VoxelRayMod;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
-import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 
 /**
- * Manages the GLSL 330 core shader programs, downscaled RGBA8 shadow FBO, and full-res scene copy
- * texture for VoxelRay's native NeoForge post-processing pipeline (OpenLTW / Mali-G615 safe).
+ * Manages GLSL 330 core shader programs, RGBA8 shadow FBO, 1x1 smooth shadow-adaptation FBOs,
+ * and scene copy FBO for VoxelRay (OpenLTW / Mali-G615 safe).
  */
 public final class VoxelRayShaderProgram {
     private static final String FULLSCREEN_VERT = """
@@ -31,7 +31,7 @@ public final class VoxelRayShaderProgram {
             uniform sampler2D u_VoxelTree;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
-            uniform vec3 u_SunDir;
+            uniform vec3 u_SunPos;
             uniform ivec3 u_GridMinBlock;
             uniform int u_GridDiameter;
             uniform int u_SectionHeight;
@@ -104,8 +104,8 @@ public final class VoxelRayShaderProgram {
 
             void main() {
                 float depth = texture(u_SceneDepth, vUv).r;
-                if (depth >= 0.9999) {
-                    // Sky pixel: shadow=1.0, isGround=0.0
+                // Skip sky (depth >= 0.9999) AND first-person hand / held items (depth < 0.08)
+                if (depth >= 0.9999 || depth < 0.08) {
                     outShadow = vec4(1.0, 0.0, 1.0, 1.0);
                     return;
                 }
@@ -113,12 +113,25 @@ public final class VoxelRayShaderProgram {
                 vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
                 vec4 worldRel = u_InvProjView * ndc;
                 worldRel.xyz /= worldRel.w;
-
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
-                vec3 dir = normalize(u_SunDir);
 
-                // Bias slightly along sun direction + up to avoid self-shadowing
-                vec3 rayPos = worldPos + dir * 0.65 + vec3(0.0, 0.08, 0.0);
+                // Reconstruct approximate surface normal from screen-space derivatives
+                vec3 dpdx = dFdx(worldPos);
+                vec3 dpdy = dFdy(worldPos);
+                vec3 rawN = cross(dpdx, dpdy);
+                float nLen = length(rawN);
+                vec3 normal = (nLen > 1e-5) ? (rawN / nLen) : vec3(0.0, 1.0, 0.0);
+                // Ensure normal faces camera
+                if (dot(normal, -worldRel.xyz) < 0.0) {
+                    normal = -normal;
+                }
+
+                // Per-pixel direction toward actual sky-dome sun position
+                vec3 dir = normalize(u_SunPos - worldPos);
+
+                // Push ray origin cleanly outside thin blocks (snow layers, slabs, carpets) to prevent black self-shadowing
+                ivec3 startCell = ivec3(floor(worldPos - normal * 0.05));
+                vec3 rayPos = worldPos + normal * 0.28 + dir * 0.45 + vec3(0.0, 0.10, 0.0);
                 vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
 
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
@@ -135,7 +148,8 @@ public final class VoxelRayShaderProgram {
                     if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
                         break;
                     }
-                    if (isVoxelOccupied(cell)) {
+                    // Skip the originating surface block on the first step
+                    if ((i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
                         shadowVal = 0.0;
                         break;
                     }
@@ -150,8 +164,43 @@ public final class VoxelRayShaderProgram {
                         tMax.z += tDelta.z;
                     }
                 }
-                // r = shadow, g = isGround (1.0), b = normalized depth for soft edge filtering
+                // r = shadow (0=shadowed, 1=lit), g = isWorldSurface (1=yes, 0=sky/hand), b = depth
                 outShadow = vec4(shadowVal, 1.0, clamp(depth, 0.0, 1.0), 1.0);
+            }
+            """;
+
+    // 1x1 pixel shader: scans a 6x6 grid of the shadow mask and smoothly fades shadow darkening
+    // to 0.0 when the entire screen is shadowed, restoring smoothly once any lit spot appears.
+    private static final String ADAPT_FRAG = """
+            #version 330 core
+            in vec2 vUv;
+            out vec4 outAdapt;
+
+            uniform sampler2D u_ShadowMask;
+            uniform sampler2D u_PrevAdapt;
+            uniform int u_FirstFrame;
+
+            void main() {
+                float litCount = 0.0;
+                float groundCount = 0.0;
+                for (int y = 0; y < 6; y++) {
+                    float fy = 0.08 + float(y) * (0.84 / 5.0);
+                    for (int x = 0; x < 6; x++) {
+                        float fx = 0.08 + float(x) * (0.84 / 5.0);
+                        vec4 m = texture(u_ShadowMask, vec2(fx, fy));
+                        if (m.g > 0.5) {
+                            groundCount += 1.0;
+                            if (m.r > 0.5) {
+                                litCount += 1.0;
+                            }
+                        }
+                    }
+                }
+                float litRatio = (groundCount > 0.5) ? (litCount / groundCount) : 1.0;
+                float target = smoothstep(0.005, 0.08, litRatio);
+                float prev = (u_FirstFrame == 1) ? target : texture(u_PrevAdapt, vec2(0.5)).r;
+                float adapted = mix(prev, target, 0.06);
+                outAdapt = vec4(adapted, litRatio, 0.0, 1.0);
             }
             """;
 
@@ -162,12 +211,15 @@ public final class VoxelRayShaderProgram {
 
             uniform sampler2D u_SceneColor;
             uniform sampler2D u_ShadowMask;
+            uniform sampler2D u_AdaptTex;
             uniform vec2 u_ShadowTexelSize;
 
             uniform float u_ShadowStrength;
             uniform vec3 u_ShadowTint;
             uniform float u_SunWarmth;
             uniform float u_DayFactor;
+            uniform float u_MorningFactor;
+            uniform float u_SunsetFactor;
             uniform int u_EnableAces;
             uniform float u_Exposure;
             uniform float u_Contrast;
@@ -183,8 +235,11 @@ public final class VoxelRayShaderProgram {
                 vec4 centerMask = texture(u_ShadowMask, vUv);
                 vec3 color = scene.rgb;
 
-                // Soft 4-tap upscale of shadow mask without sampling mainTarget depth (avoids Mali FBO feedback loop)
-                if (centerMask.g > 0.5 && u_ShadowStrength > 0.001) {
+                // Held items / hand / sky: skip shadow darkening and heavy hue shifting
+                if (centerMask.g > 0.5) {
+                    float adaptEnable = texture(u_AdaptTex, vec2(0.5)).r;
+                    float effStrength = u_ShadowStrength * adaptEnable;
+
                     vec2 offsets[4] = vec2[4](
                         vec2(-0.5, -0.5), vec2(0.5, -0.5),
                         vec2(-0.5,  0.5), vec2(0.5,  0.5)
@@ -199,28 +254,37 @@ public final class VoxelRayShaderProgram {
                         sumW += w;
                     }
                     float shadow = (sumW > 0.0001) ? (sumS / sumW) : centerMask.r;
-                    float effectiveShadow = mix(1.0, shadow, u_DayFactor);
+                    float litMask = mix(1.0, shadow, u_DayFactor);
 
-                    vec3 shaded = color * u_ShadowTint * (1.0 - u_ShadowStrength);
-                    vec3 lit = color * (1.0 + vec3(u_SunWarmth, u_SunWarmth * 0.55, -u_SunWarmth * 0.25) * u_DayFactor);
-                    color = mix(shaded, lit, effectiveShadow);
+                    // Shadowed areas: clean, natural darkening (never crushed pitch black, removes morning/sunset tint)
+                    vec3 subtleShadowTint = mix(vec3(1.0), u_ShadowTint, 0.30);
+                    vec3 shaded = color * mix(vec3(1.0), subtleShadowTint * (1.0 - effStrength), 1.0);
+
+                    // Lit areas: gentle daylight warmth + early morning yellow tint + sunset orange tint
+                    // (Hue-safe: avoids subtracting blue aggressively so water stays natural blue)
+                    vec3 sunTint = vec3(1.0) + vec3(u_SunWarmth * 0.45, u_SunWarmth * 0.25, 0.0) * u_DayFactor;
+                    vec3 morningTint = vec3(1.18, 1.13, 0.86); // Golden yellow early morning
+                    vec3 sunsetTint  = vec3(1.25, 0.92, 0.72); // Warm orange sunset
+                    sunTint = mix(sunTint, sunTint * morningTint, u_MorningFactor);
+                    sunTint = mix(sunTint, sunTint * sunsetTint, u_SunsetFactor);
+                    vec3 lit = color * sunTint;
+
+                    color = mix(shaded, lit, litMask);
                 }
 
-                // Exposure & Contrast
+                // Gentle, hue-preserving color grading
                 color *= u_Exposure;
-                color = (color - 0.5) * u_Contrast + 0.5;
-                color = max(color, vec3(0.0));
+                color = mix(color, max((color - 0.5) * u_Contrast + 0.5, vec3(0.0)), 0.65);
 
-                // ACES Filmic Tonemapping
                 if (u_EnableAces == 1) {
-                    color = acesFilmic(color);
+                    // Blend ACES gently so water & items keep accurate hues
+                    color = mix(color, acesFilmic(color * 1.05), 0.55);
                 }
 
-                // Vibrance + Saturation
                 float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
                 float maxC = max(color.r, max(color.g, color.b));
                 float minC = min(color.r, min(color.g, color.b));
-                float satAmount = u_Saturation + u_Vibrance * (1.0 - (maxC - minC));
+                float satAmount = clamp(mix(1.0, u_Saturation, 0.6) + u_Vibrance * 0.45 * (1.0 - (maxC - minC)), 0.85, 1.35);
                 color = mix(vec3(luma), color, satAmount);
 
                 fragColor = vec4(clamp(color, 0.0, 1.0), scene.a);
@@ -230,12 +294,20 @@ public final class VoxelRayShaderProgram {
     private int emptyVao = 0;
     private int quadVbo = 0;
     private int rayProgram = 0;
+    private int adaptProgram = 0;
     private int compositeProgram = 0;
 
     private int shadowFbo = 0;
     private int shadowTex = 0;
     private int sceneCopyFbo = 0;
     private int sceneCopyTex = 0;
+
+    // 1x1 ping-pong FBOs for smooth full-screen shadow adaptation
+    private final int[] adaptFbo = new int[2];
+    private final int[] adaptTex = new int[2];
+    private int adaptIndex = 0;
+    private boolean adaptInitialized = false;
+
     private int cachedWidth = -1;
     private int cachedHeight = -1;
     private int cachedShadowW = -1;
@@ -260,8 +332,29 @@ public final class VoxelRayShaderProgram {
         if (rayProgram == 0) {
             rayProgram = linkProgram(FULLSCREEN_VERT, RAY_SHADOW_FRAG);
         }
+        if (adaptProgram == 0) {
+            adaptProgram = linkProgram(FULLSCREEN_VERT, ADAPT_FRAG);
+        }
         if (compositeProgram == 0) {
             compositeProgram = linkProgram(FULLSCREEN_VERT, COMPOSITE_GRADE_FRAG);
+        }
+
+        if (adaptFbo[0] == 0) {
+            for (int i = 0; i < 2; i++) {
+                adaptTex[i] = GL11.glGenTextures();
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, adaptTex[i]);
+                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, 1, 1, 0,
+                        GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+
+                adaptFbo[i] = GL30.glGenFramebuffers();
+                GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, adaptFbo[i]);
+                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                        GL11.GL_TEXTURE_2D, adaptTex[i], 0);
+            }
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+            adaptInitialized = false;
         }
 
         int sw = Math.max(1, (width + downscale - 1) / downscale);
@@ -295,7 +388,6 @@ public final class VoxelRayShaderProgram {
 
             shadowTex = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, shadowTex);
-            // Use universal GL_RGBA8 instead of GL_R8 to avoid OpenLTW format conversion issues
             GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, sw, sh, 0,
                     GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
@@ -316,6 +408,7 @@ public final class VoxelRayShaderProgram {
 
     public int getEmptyVao() { return emptyVao; }
     public int getRayProgram() { return rayProgram; }
+    public int getAdaptProgram() { return adaptProgram; }
     public int getCompositeProgram() { return compositeProgram; }
     public int getShadowFbo() { return shadowFbo; }
     public int getShadowTex() { return shadowTex; }
@@ -323,6 +416,15 @@ public final class VoxelRayShaderProgram {
     public int getSceneCopyTex() { return sceneCopyTex; }
     public int getShadowWidth() { return cachedShadowW; }
     public int getShadowHeight() { return cachedShadowH; }
+
+    public int getPrevAdaptTex() { return adaptTex[adaptIndex]; }
+    public int getNextAdaptFbo() { return adaptFbo[1 - adaptIndex]; }
+    public int getCurrentAdaptTex() { return adaptTex[1 - adaptIndex]; }
+    public boolean isAdaptFirstFrame() { return !adaptInitialized; }
+    public void advanceAdapt() {
+        adaptIndex = 1 - adaptIndex;
+        adaptInitialized = true;
+    }
 
     private static int linkProgram(String vertSrc, String fragSrc) {
         int vs = compile(GL20.GL_VERTEX_SHADER, vertSrc);
@@ -362,11 +464,17 @@ public final class VoxelRayShaderProgram {
         if (emptyVao != 0) { GL30.glDeleteVertexArrays(emptyVao); emptyVao = 0; }
         if (quadVbo != 0) { GL15.glDeleteBuffers(quadVbo); quadVbo = 0; }
         if (rayProgram != 0) { GL20.glDeleteProgram(rayProgram); rayProgram = 0; }
+        if (adaptProgram != 0) { GL20.glDeleteProgram(adaptProgram); adaptProgram = 0; }
         if (compositeProgram != 0) { GL20.glDeleteProgram(compositeProgram); compositeProgram = 0; }
         if (shadowFbo != 0) { GL30.glDeleteFramebuffers(shadowFbo); shadowFbo = 0; }
         if (shadowTex != 0) { GL11.glDeleteTextures(shadowTex); shadowTex = 0; }
         if (sceneCopyFbo != 0) { GL30.glDeleteFramebuffers(sceneCopyFbo); sceneCopyFbo = 0; }
         if (sceneCopyTex != 0) { GL11.glDeleteTextures(sceneCopyTex); sceneCopyTex = 0; }
+        for (int i = 0; i < 2; i++) {
+            if (adaptFbo[i] != 0) { GL30.glDeleteFramebuffers(adaptFbo[i]); adaptFbo[i] = 0; }
+            if (adaptTex[i] != 0) { GL11.glDeleteTextures(adaptTex[i]); adaptTex[i] = 0; }
+        }
+        adaptInitialized = false;
         cachedWidth = cachedHeight = cachedShadowW = cachedShadowH = -1;
     }
 }

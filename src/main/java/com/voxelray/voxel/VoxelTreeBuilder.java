@@ -1,9 +1,13 @@
 package com.voxelray.voxel;
 
 import com.voxelray.config.VoxelRayConfig;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -13,7 +17,6 @@ import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL21;
-import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
@@ -22,15 +25,8 @@ import java.util.Arrays;
 
 /**
  * Builds a flat, pointer-free 2-level 64-tree (4x4x4 coarse bitmask + 4x4x4 leaf bitmasks)
- * from loaded Minecraft chunk sections and uploads it to a GL_RG32UI usampler2D texture.
- *
- * <p>Texture layout (2048-wide rows of uvec2 = 64-bit masks):
- * <ul>
- *   <li>Indices {@code [0 .. totalSections - 1]}: section directory. Each entry stores
- *       {@code (leafBaseOffset, 0)} or {@code (0xFFFFFFFF, 0)} if the section is empty.</li>
- *   <li>At {@code leafBaseOffset}: entry 0 is the 64-bit {@code 4x4x4} coarse occupancy mask;
- *       entries {@code 1 .. popcount(coarse)} are the occupied {@code 4x4x4} leaf voxel masks.</li>
- * </ul>
+ * from loaded Minecraft chunk sections and uploads it to a universal GL_RGBA8 texture.
+ * Preserves overlapping sections on chunk-grid shifts so shadows never drop out while walking.
  */
 public final class VoxelTreeBuilder {
     public static final int TEX_WIDTH = 2048;
@@ -56,46 +52,85 @@ public final class VoxelTreeBuilder {
         int diameter = radius * 2 + 1;
         int totalSections = diameter * SECTION_HEIGHT * diameter;
 
-        if (radius != chunkRadius || Math.abs(playerChunkX - originChunkX) >= 2 || Math.abs(playerChunkZ - originChunkZ) >= 2) {
+        boolean radiusChanged = (radius != chunkRadius);
+        boolean shifted = !radiusChanged && (Math.abs(playerChunkX - originChunkX) >= 2 || Math.abs(playerChunkZ - originChunkZ) >= 2);
+
+        if (radiusChanged || shifted) {
+            long[][] newCoarse = new long[totalSections][];
+            long[][] newLeaves = new long[totalSections][];
+            boolean[] newBuilt = new boolean[totalSections];
+
+            // Shift existing built sections into the new window so shadows stay intact without reloading!
+            if (shifted && gridDiameter == diameter && originChunkX != Integer.MIN_VALUE) {
+                int oldMinCx = originChunkX - chunkRadius;
+                int oldMinCz = originChunkZ - chunkRadius;
+                int newMinCx = playerChunkX - radius;
+                int newMinCz = playerChunkZ - radius;
+                int dx = newMinCx - oldMinCx;
+                int dz = newMinCz - oldMinCz;
+
+                for (int czOff = 0; czOff < diameter; czOff++) {
+                    int oldCzOff = czOff + dz;
+                    if (oldCzOff < 0 || oldCzOff >= diameter) continue;
+                    for (int cxOff = 0; cxOff < diameter; cxOff++) {
+                        int oldCxOff = cxOff + dx;
+                        if (oldCxOff < 0 || oldCxOff >= diameter) continue;
+                        for (int sy = 0; sy < SECTION_HEIGHT; sy++) {
+                            int oldIdx = (sy * diameter + oldCzOff) * diameter + oldCxOff;
+                            int newIdx = (sy * diameter + czOff) * diameter + cxOff;
+                            newCoarse[newIdx] = sectionCoarse[oldIdx];
+                            newLeaves[newIdx] = sectionLeaves[oldIdx];
+                            newBuilt[newIdx] = sectionBuilt[oldIdx];
+                        }
+                    }
+                }
+            }
+
             chunkRadius = radius;
             gridDiameter = diameter;
             originChunkX = playerChunkX;
             originChunkZ = playerChunkZ;
-            sectionCoarse = new long[totalSections][];
-            sectionLeaves = new long[totalSections][];
-            sectionBuilt = new boolean[totalSections];
+            sectionCoarse = newCoarse;
+            sectionLeaves = newLeaves;
+            sectionBuilt = newBuilt;
             gpuDirty = true;
         }
 
-        // Build up to 24 unbuilt sections per tick to avoid frame hitches
+        // Build up to 32 unbuilt sections per tick (prioritizing nearest chunks around player first)
         int builtThisTick = 0;
         int minCx = originChunkX - chunkRadius;
         int minCz = originChunkZ - chunkRadius;
+        int center = chunkRadius;
 
-        for (int czOff = 0; czOff < gridDiameter && builtThisTick < 24; czOff++) {
-            for (int cxOff = 0; cxOff < gridDiameter && builtThisTick < 24; cxOff++) {
-                int cx = minCx + cxOff;
-                int cz = minCz + czOff;
-                LevelChunk chunk = (LevelChunk) level.getChunk(cx, cz, ChunkStatus.FULL, false);
-                if (chunk == null) {
-                    continue;
-                }
-                LevelChunkSection[] sections = chunk.getSections();
-                for (int sy = 0; sy < SECTION_HEIGHT; sy++) {
-                    int idx = sectionIndex(cxOff, sy, czOff);
-                    if (sectionBuilt[idx]) {
+        for (int ring = 0; ring <= chunkRadius && builtThisTick < 32; ring++) {
+            for (int czOff = Math.max(0, center - ring); czOff <= Math.min(gridDiameter - 1, center + ring) && builtThisTick < 32; czOff++) {
+                for (int cxOff = Math.max(0, center - ring); cxOff <= Math.min(gridDiameter - 1, center + ring) && builtThisTick < 32; cxOff++) {
+                    if (ring > 0 && Math.abs(cxOff - center) < ring && Math.abs(czOff - center) < ring) {
                         continue;
                     }
-                    int chunkSecIdx = (MIN_SECTION_Y + sy) - level.getMinSection();
-                    if (chunkSecIdx >= 0 && chunkSecIdx < sections.length) {
-                        buildSection(idx, sections[chunkSecIdx]);
-                    } else {
-                        sectionCoarse[idx] = null;
-                        sectionLeaves[idx] = null;
+                    int cx = minCx + cxOff;
+                    int cz = minCz + czOff;
+                    LevelChunk chunk = (LevelChunk) level.getChunk(cx, cz, ChunkStatus.FULL, false);
+                    if (chunk == null) {
+                        continue;
                     }
-                    sectionBuilt[idx] = true;
-                    gpuDirty = true;
-                    builtThisTick++;
+                    LevelChunkSection[] sections = chunk.getSections();
+                    for (int sy = 0; sy < SECTION_HEIGHT; sy++) {
+                        int idx = sectionIndex(cxOff, sy, czOff);
+                        if (sectionBuilt[idx]) {
+                            continue;
+                        }
+                        int chunkSecIdx = (MIN_SECTION_Y + sy) - level.getMinSection();
+                        if (chunkSecIdx >= 0 && chunkSecIdx < sections.length) {
+                            buildSection(idx, sections[chunkSecIdx]);
+                        } else {
+                            sectionCoarse[idx] = null;
+                            sectionLeaves[idx] = null;
+                        }
+                        sectionBuilt[idx] = true;
+                        gpuDirty = true;
+                        builtThisTick++;
+                    }
                 }
             }
         }
@@ -121,6 +156,44 @@ public final class VoxelTreeBuilder {
         }
     }
 
+    private static boolean castsShadow(BlockState state) {
+        if (state.isAir()) {
+            return false;
+        }
+        Block block = state.getBlock();
+        // Thin snow layers (1..5) should not self-shadow as full opaque cubes
+        if (block instanceof SnowLayerBlock) {
+            return state.getValue(SnowLayerBlock.LAYERS) >= 6;
+        }
+        // Skip water, lava, glass, ice, and transparent blocks
+        if (!state.getFluidState().isEmpty() && !state.canOcclude()) {
+            return false;
+        }
+        if (block instanceof TransparentBlock || block == Blocks.GLASS || block == Blocks.ICE) {
+            return false;
+        }
+        // Standard full opaque blocks
+        if (state.canOcclude()) {
+            return true;
+        }
+        // Explicitly include leaves, slabs, stairs, fences, walls, doors, trapdoors, logs, planks, and solid furniture
+        if (state.is(BlockTags.LEAVES)
+                || state.is(BlockTags.SLABS)
+                || state.is(BlockTags.STAIRS)
+                || state.is(BlockTags.FENCES)
+                || state.is(BlockTags.WALLS)
+                || state.is(BlockTags.DOORS)
+                || state.is(BlockTags.TRAPDOORS)
+                || state.is(BlockTags.LOGS)
+                || state.is(BlockTags.PLANKS)) {
+            return true;
+        }
+        // Any other solid motion-blocking non-transparent block (chests, beds, anvils, modded solid blocks)
+        return state.blocksMotion()
+                && !state.is(BlockTags.IMPERMEABLE)
+                && !state.is(BlockTags.WOOL_CARPETS);
+    }
+
     private void buildSection(int idx, LevelChunkSection section) {
         if (section == null || section.hasOnlyAir()) {
             sectionCoarse[idx] = null;
@@ -139,7 +212,7 @@ public final class VoxelTreeBuilder {
                 int lz = z & 3;
                 for (int x = 0; x < 16; x++) {
                     BlockState state = section.getBlockState(x, y, z);
-                    if (state.isAir() || !state.canOcclude()) {
+                    if (!castsShadow(state)) {
                         continue;
                     }
                     int cx = x >> 2;
@@ -177,6 +250,7 @@ public final class VoxelTreeBuilder {
     public int uploadIfDirty() {
         if (glTextureId == 0) {
             glTextureId = GL11.glGenTextures();
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
@@ -196,15 +270,12 @@ public final class VoxelTreeBuilder {
             }
         }
 
-        // Pack each 64-bit node as 2 adjacent GL_RGBA8 texels (8 bytes total) so OpenLTW/GLES
-        // never needs integer texture format conversion.
         int totalTexels = totalEntries * 2;
         int texHeight = Math.max(1, (totalTexels + TEX_WIDTH - 1) / TEX_WIDTH);
         int byteCapacity = texHeight * TEX_WIDTH * 4;
         ByteBuffer buf = MemoryUtil.memAlloc(byteCapacity);
         buf.order(ByteOrder.LITTLE_ENDIAN);
         try {
-            // Fill directory
             int cursor = totalSections;
             for (int i = 0; i < totalSections; i++) {
                 if (sectionCoarse[i] == null || sectionLeaves[i] == null) {
@@ -214,7 +285,6 @@ public final class VoxelTreeBuilder {
                     cursor += 1 + sectionLeaves[i].length;
                 }
             }
-            // Fill 64-tree nodes
             for (int i = 0; i < totalSections; i++) {
                 long[] coarse = sectionCoarse[i];
                 long[] leaves = sectionLeaves[i];
@@ -230,8 +300,6 @@ public final class VoxelTreeBuilder {
             }
             buf.flip();
 
-            // Save and reset pixel unpack state so dirty Minecraft/Sodium NativeImage unpack params
-            // (ROW_LENGTH / SKIP_ROWS / SKIP_PIXELS / PBO) can never cause an OOB read in libGLES_mali.so
             int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
             int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
             int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
@@ -275,21 +343,10 @@ public final class VoxelTreeBuilder {
         buf.putInt((int) ((val >>> 32) & 0xFFFFFFFFL));
     }
 
-    public int getGridMinBlockX() {
-        return (originChunkX - chunkRadius) << 4;
-    }
-
-    public int getGridMinBlockY() {
-        return MIN_SECTION_Y << 4;
-    }
-
-    public int getGridMinBlockZ() {
-        return (originChunkZ - chunkRadius) << 4;
-    }
-
-    public int getGridDiameter() {
-        return gridDiameter;
-    }
+    public int getGridMinBlockX() { return (originChunkX - chunkRadius) << 4; }
+    public int getGridMinBlockY() { return MIN_SECTION_Y << 4; }
+    public int getGridMinBlockZ() { return (originChunkZ - chunkRadius) << 4; }
+    public int getGridDiameter() { return gridDiameter; }
 
     public int getBuiltSectionCount() {
         int c = 0;

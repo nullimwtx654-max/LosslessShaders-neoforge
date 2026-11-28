@@ -106,17 +106,34 @@ public final class VoxelRayRenderer {
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, SHADERS.getSceneCopyFbo());
         GL30.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
 
-        // Compute sun direction from celestial angle
-        float sunAngle = level.getSunAngle(event.getPartialTick().getGameTimeDeltaPartialTick(true));
+        // Compute sun direction & early-morning / sunset tint weights from day time
+        float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(true);
+        float sunAngle = level.getSunAngle(partialTick);
         float sunX = -Mth.sin(sunAngle);
         float sunY = Mth.cos(sunAngle);
-        float sunZ = 0.25f;
-        float dayFactor = Mth.clamp((sunY + 0.1f) * 3.0f, 0.0f, 1.0f);
+        float sunZ = 0.18f;
+        float dayFactor = Mth.clamp((sunY + 0.12f) * 3.0f, 0.0f, 1.0f);
+
+        long dayTick = Math.floorMod(level.getDayTime(), 24000L);
+        // Early morning (sunrise -> 2500 ticks): warm golden-yellow tint
+        float morningDist = (dayTick >= 22500L) ? (24000L - dayTick) : dayTick;
+        float morningFactor = (dayTick >= 22500L || dayTick <= 2800L)
+                ? Mth.clamp(1.0f - Math.abs(morningDist - 600.0f) / 2200.0f, 0.0f, 1.0f)
+                : 0.0f;
+        // Sunset (11200 -> 13600 ticks): warm orange tint
+        float sunsetFactor = (dayTick >= 11200L && dayTick <= 13600L)
+                ? Mth.clamp(1.0f - Math.abs(dayTick - 12400.0f) / 1200.0f, 0.0f, 1.0f)
+                : 0.0f;
+
         if (sunY < 0.0f) {
             // Moonlight fallback direction
             sunX = -sunX;
             sunY = -sunY;
         }
+        float sunLen = (float) Math.sqrt(sunX * sunX + sunY * sunY + sunZ * sunZ);
+        float sunDirX = sunX / sunLen;
+        float sunDirY = sunY / sunLen;
+        float sunDirZ = sunZ / sunLen;
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
@@ -131,8 +148,9 @@ public final class VoxelRayRenderer {
         GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
 
         int rayProg = SHADERS.getRayProgram();
+        int adaptProg = SHADERS.getAdaptProgram();
         int compProgCheck = SHADERS.getCompositeProgram();
-        if (rayProg == 0 || compProgCheck == 0) {
+        if (rayProg == 0 || adaptProg == 0 || compProgCheck == 0) {
             return;
         }
         GL20.glUseProgram(rayProg);
@@ -153,7 +171,10 @@ public final class VoxelRayRenderer {
 
         GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_CameraPos"),
                 (float) camPos.x, (float) camPos.y, (float) camPos.z);
-        GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunDir"), sunX, sunY, sunZ);
+        GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunPos"),
+                (float) camPos.x + sunDirX * 512.0f,
+                (float) camPos.y + sunDirY * 512.0f,
+                (float) camPos.z + sunDirZ * 512.0f);
         GL20.glUniform3i(GL20.glGetUniformLocation(rayProg, "u_GridMinBlock"),
                 TREE_BUILDER.getGridMinBlockX(),
                 TREE_BUILDER.getGridMinBlockY(),
@@ -165,13 +186,33 @@ public final class VoxelRayRenderer {
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // Unbind depth & voxel textures BEFORE binding mainTarget for write (prevents Mali feedback loop!)
+        // Unbind depth & voxel textures BEFORE running adapt/composite passes (prevents Mali feedback loop!)
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
 
-        // 3. Soft upscale + color grading pass back into mainRenderTarget (no depth texture bound!)
+        // 2b. 1x1 smooth shadow-adaptation pass (disables darkening smoothly when entire screen is in shadow)
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getNextAdaptFbo());
+        GL11.glViewport(0, 0, 1, 1);
+        GL20.glUseProgram(adaptProg);
+
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getShadowTex());
+        GL20.glUniform1i(GL20.glGetUniformLocation(adaptProg, "u_ShadowMask"), 0);
+
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getPrevAdaptTex());
+        GL20.glUniform1i(GL20.glGetUniformLocation(adaptProg, "u_PrevAdapt"), 1);
+
+        GL20.glUniform1i(GL20.glGetUniformLocation(adaptProg, "u_FirstFrame"),
+                SHADERS.isAdaptFirstFrame() ? 1 : 0);
+
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+        int currentAdaptTex = SHADERS.getCurrentAdaptTex();
+        SHADERS.advanceAdapt();
+
+        // 3. Soft upscale + morning/sunset tint + color grading pass back into mainRenderTarget
         mainTarget.bindWrite(true);
         GL11.glViewport(0, 0, width, height);
 
@@ -186,6 +227,10 @@ public final class VoxelRayRenderer {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getShadowTex());
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_ShadowMask"), 1);
 
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, currentAdaptTex);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_AdaptTex"), 2);
+
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ShadowTexelSize"),
                 1.0f / SHADERS.getShadowWidth(), 1.0f / SHADERS.getShadowHeight());
 
@@ -198,6 +243,8 @@ public final class VoxelRayRenderer {
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunWarmth"),
                 VoxelRayConfig.CLIENT.sunWarmth.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_DayFactor"), dayFactor);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_MorningFactor"), morningFactor);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunsetFactor"), sunsetFactor);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAces"),
                 VoxelRayConfig.CLIENT.enableAcesTonemap.get() ? 1 : 0);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Exposure"),
