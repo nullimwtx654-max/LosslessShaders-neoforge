@@ -40,8 +40,7 @@ public final class VoxelRayShaderProgram {
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
             uniform vec3 u_SunDir;
-            uniform vec3 u_SunPos;
-            uniform int u_WorldSpaceSun;
+            uniform int u_PerAreaSun;
             uniform ivec3 u_GridMinBlock;
             uniform int u_GridDiameter;
             uniform int u_SectionHeight;
@@ -178,8 +177,16 @@ public final class VoxelRayShaderProgram {
                     normal = -normal;
                 }
 
-                // Sun direction: Time-Locked (fixed world-space angle for current time) OR Local Sky-Dome
-                vec3 dir = (u_WorldSpaceSun == 1) ? normalize(u_SunDir) : normalize(u_SunPos - worldPos);
+                // Per-Area Sun: each world region computes where the sun sits in the sky for *that* area
+                // at the current time of day (anchored to world coords, NEVER moving with the player/camera).
+                vec3 dir;
+                if (u_PerAreaSun == 1) {
+                    vec2 areaOriginXZ = floor(worldPos.xz / 512.0) * 512.0 + 256.0;
+                    vec3 areaSunPos = vec3(areaOriginXZ.x, 64.0, areaOriginXZ.y) + normalize(u_SunDir) * 600.0;
+                    dir = normalize(areaSunPos - worldPos);
+                } else {
+                    dir = normalize(u_SunDir);
+                }
                 float ndotl = dot(normal, dir);
 
                 float shadowVal = 1.0;
@@ -278,6 +285,10 @@ public final class VoxelRayShaderProgram {
             uniform float u_DayFactor;
             uniform float u_MorningFactor;
             uniform float u_SunsetFactor;
+            uniform int u_SoftShadowBlur;
+            uniform int u_EnableBloom;
+            uniform int u_EnableAtmoHaze;
+            uniform int u_EnableVignette;
             uniform int u_EnableAces;
             uniform float u_Exposure;
             uniform float u_Contrast;
@@ -304,14 +315,37 @@ public final class VoxelRayShaderProgram {
                     );
                     float sumW = 0.0;
                     float sumS = 0.0;
+                    float minS = 1.0;
+                    float maxS = 0.0;
                     for (int i = 0; i < 4; i++) {
                         vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
                         vec4 m = texture(u_ShadowMask, suv);
                         float w = m.g * exp(-abs(centerMask.b - m.b) * 180.0);
                         sumS += m.r * w;
                         sumW += w;
+                        minS = min(minS, m.r);
+                        maxS = max(maxS, m.r);
                     }
                     float shadow = (sumW > 0.0001) ? (sumS / sumW) : centerMask.r;
+
+                    // Optional edge-only blur where shadow and light meet (OFF by default)
+                    if (u_SoftShadowBlur == 1 && (maxS - minS) > 0.12) {
+                        float bSumS = 0.0;
+                        float bSumW = 0.0;
+                        for (int dy = -1; dy <= 1; dy++) {
+                            for (int dx = -1; dx <= 1; dx++) {
+                                vec2 buv = clamp(vUv + vec2(float(dx), float(dy)) * u_ShadowTexelSize * 1.35, vec2(0.001), vec2(0.999));
+                                vec4 bm = texture(u_ShadowMask, buv);
+                                float gw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                                float dw = bm.g * exp(-abs(centerMask.b - bm.b) * 140.0) * gw;
+                                bSumS += bm.r * dw;
+                                bSumW += dw;
+                            }
+                        }
+                        if (bSumW > 0.0001) {
+                            shadow = bSumS / bSumW;
+                        }
+                    }
                     float litMask = mix(1.0, shadow, u_DayFactor);
 
                     // Shadowed areas: single non-stackable darkening pass (removes morning/sunset tint)
@@ -329,6 +363,31 @@ public final class VoxelRayShaderProgram {
                     color = mix(shaded, lit, litMask);
                 }
 
+                // Fancy Option 1: Subtle warm bloom glow on bright highlights
+                if (u_EnableBloom == 1) {
+                    vec3 bAcc = vec3(0.0);
+                    vec2 bStep = u_ShadowTexelSize * 1.6;
+                    vec3 s0 = texture(u_SceneColor, clamp(vUv + vec2( bStep.x,  bStep.y), vec2(0.001), vec2(0.999))).rgb;
+                    vec3 s1 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x,  bStep.y), vec2(0.001), vec2(0.999))).rgb;
+                    vec3 s2 = texture(u_SceneColor, clamp(vUv + vec2( bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
+                    vec3 s3 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
+                    bAcc += max(s0 - vec3(0.72), vec3(0.0));
+                    bAcc += max(s1 - vec3(0.72), vec3(0.0));
+                    bAcc += max(s2 - vec3(0.72), vec3(0.0));
+                    bAcc += max(s3 - vec3(0.72), vec3(0.0));
+                    color += bAcc * 0.14;
+                }
+
+                // Fancy Option 2: Gentle atmospheric distance haze on far terrain
+                if (u_EnableAtmoHaze == 1 && centerMask.g > 0.5) {
+                    float distFactor = smoothstep(0.92, 0.998, centerMask.b);
+                    vec3 dayHaze = vec3(0.74, 0.84, 0.96);
+                    vec3 warmHaze = mix(vec3(0.98, 0.88, 0.62), vec3(0.96, 0.62, 0.42), clamp(u_SunsetFactor, 0.0, 1.0));
+                    vec3 hazeColor = mix(dayHaze, warmHaze, clamp(u_MorningFactor + u_SunsetFactor, 0.0, 1.0));
+                    hazeColor = mix(vec3(0.08, 0.10, 0.18), hazeColor, u_DayFactor);
+                    color = mix(color, hazeColor, distFactor * 0.24);
+                }
+
                 color *= u_Exposure;
                 color = mix(color, max((color - 0.5) * u_Contrast + 0.5, vec3(0.0)), 0.65);
 
@@ -341,6 +400,13 @@ public final class VoxelRayShaderProgram {
                 float minC = min(color.r, min(color.g, color.b));
                 float satAmount = clamp(mix(1.0, u_Saturation, 0.6) + u_Vibrance * 0.45 * (1.0 - (maxC - minC)), 0.85, 1.35);
                 color = mix(vec3(luma), color, satAmount);
+
+                // Fancy Option 3: Subtle cinematic vignette
+                if (u_EnableVignette == 1) {
+                    vec2 vc = vUv - vec2(0.5);
+                    float vig = 1.0 - dot(vc, vc) * 0.55;
+                    color *= clamp(vig, 0.72, 1.0);
+                }
 
                 fragColor = vec4(clamp(color, 0.0, 1.0), scene.a);
             }

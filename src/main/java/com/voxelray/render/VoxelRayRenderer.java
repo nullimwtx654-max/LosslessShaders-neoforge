@@ -181,12 +181,8 @@ public final class VoxelRayRenderer {
         GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_CameraPos"),
                 (float) camPos.x, (float) camPos.y, (float) camPos.z);
         GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunDir"), sunDirX, sunDirY, sunDirZ);
-        GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_SunPos"),
-                (float) camPos.x + sunDirX * 512.0f,
-                (float) camPos.y + sunDirY * 512.0f,
-                (float) camPos.z + sunDirZ * 512.0f);
-        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_WorldSpaceSun"),
-                VoxelRayConfig.CLIENT.worldSpaceSun.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PerAreaSun"),
+                VoxelRayConfig.CLIENT.perAreaSun.get() ? 1 : 0);
         GL20.glUniform3i(GL20.glGetUniformLocation(rayProg, "u_GridMinBlock"),
                 TREE_BUILDER.getGridMinBlockX(),
                 TREE_BUILDER.getGridMinBlockY(),
@@ -294,6 +290,14 @@ public final class VoxelRayRenderer {
         float tintMult = VoxelRayConfig.CLIENT.timeTintIntensity.get().floatValue();
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_MorningFactor"), morningFactor * tintMult);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunsetFactor"), sunsetFactor * tintMult);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_SoftShadowBlur"),
+                VoxelRayConfig.CLIENT.softShadowEdgeBlur.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableBloom"),
+                VoxelRayConfig.CLIENT.enableBloom.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAtmoHaze"),
+                VoxelRayConfig.CLIENT.enableAtmoHaze.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableVignette"),
+                VoxelRayConfig.CLIENT.enableVignette.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAces"),
                 VoxelRayConfig.CLIENT.enableAcesTonemap.get() ? 1 : 0);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Exposure"),
@@ -350,10 +354,17 @@ public final class VoxelRayRenderer {
                             return 1;
                         }))
                         .then(Commands.literal("sunmode").executes(ctx -> {
-                            boolean next = !VoxelRayConfig.CLIENT.worldSpaceSun.get();
-                            VoxelRayConfig.CLIENT.worldSpaceSun.set(next);
+                            boolean next = !VoxelRayConfig.CLIENT.perAreaSun.get();
+                            VoxelRayConfig.CLIENT.perAreaSun.set(next);
                             VoxelRayConfig.CLIENT_SPEC.save();
-                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay sun mode: " + (next ? "Time-Locked (Fixed)" : "Sky-Dome (Local)")), false);
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay sun mode: " + (next ? "Per-Area (World)" : "Parallel (Flat)")), false);
+                            return 1;
+                        }))
+                        .then(Commands.literal("edgeblur").executes(ctx -> {
+                            boolean next = !VoxelRayConfig.CLIENT.softShadowEdgeBlur.get();
+                            VoxelRayConfig.CLIENT.softShadowEdgeBlur.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay shadow edge blur " + (next ? "enabled" : "disabled")), false);
                             return 1;
                         }))
                         .then(Commands.literal("status").executes(ctx -> {
@@ -369,43 +380,9 @@ public final class VoxelRayRenderer {
                         .then(Commands.literal("preset")
                                 .then(Commands.argument("name", StringArgumentType.word()).executes(ctx -> {
                                     String name = StringArgumentType.getString(ctx, "name").toLowerCase();
-                                    switch (name) {
-                                        case "cinematic" -> {
-                                            VoxelRayConfig.CLIENT.shadowStrength.set(0.62);
-                                            VoxelRayConfig.CLIENT.sunWarmth.set(0.24);
-                                            VoxelRayConfig.CLIENT.exposure.set(1.10);
-                                            VoxelRayConfig.CLIENT.contrast.set(1.10);
-                                            VoxelRayConfig.CLIENT.saturation.set(1.14);
-                                            VoxelRayConfig.CLIENT.vibrance.set(0.28);
-                                            VoxelRayConfig.CLIENT.enableAcesTonemap.set(true);
-                                        }
-                                        case "vivid" -> {
-                                            VoxelRayConfig.CLIENT.shadowStrength.set(0.48);
-                                            VoxelRayConfig.CLIENT.sunWarmth.set(0.20);
-                                            VoxelRayConfig.CLIENT.exposure.set(1.12);
-                                            VoxelRayConfig.CLIENT.contrast.set(1.06);
-                                            VoxelRayConfig.CLIENT.saturation.set(1.22);
-                                            VoxelRayConfig.CLIENT.vibrance.set(0.35);
-                                            VoxelRayConfig.CLIENT.enableAcesTonemap.set(true);
-                                        }
-                                        case "natural" -> {
-                                            VoxelRayConfig.CLIENT.shadowStrength.set(0.45);
-                                            VoxelRayConfig.CLIENT.sunWarmth.set(0.12);
-                                            VoxelRayConfig.CLIENT.exposure.set(1.04);
-                                            VoxelRayConfig.CLIENT.contrast.set(1.03);
-                                            VoxelRayConfig.CLIENT.saturation.set(1.05);
-                                            VoxelRayConfig.CLIENT.vibrance.set(0.15);
-                                            VoxelRayConfig.CLIENT.enableAcesTonemap.set(true);
-                                        }
-                                        case "potato" -> {
-                                            VoxelRayConfig.CLIENT.downscaleFactor.set(4);
-                                            VoxelRayConfig.CLIENT.maxRaySteps.set(28);
-                                            VoxelRayConfig.CLIENT.shadowStrength.set(0.45);
-                                        }
-                                        default -> {
-                                            ctx.getSource().sendFailure(Component.literal("Unknown preset. Use: cinematic, vivid, natural, potato"));
-                                            return 0;
-                                        }
+                                    if (!VoxelRayConfig.applyPreset(name)) {
+                                        ctx.getSource().sendFailure(Component.literal("Unknown preset. Use: potato, less_potato, optimized, least_potato"));
+                                        return 0;
                                     }
                                     ctx.getSource().sendSuccess(() -> Component.literal("Applied VoxelRay preset: " + name), false);
                                     return 1;
