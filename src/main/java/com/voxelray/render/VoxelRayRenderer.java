@@ -9,13 +9,22 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.BiomeTags;
 import net.minecraft.util.Mth;
-import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
@@ -23,6 +32,7 @@ import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL20;
@@ -30,14 +40,23 @@ import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryStack;
 
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 /**
- * Native NeoForge post-world pass executing the 1/9th-res 64-tree raytraced shadows
- * and ACES color-grading pipeline without requiring Iris or OptiFine.
+ * Native NeoForge post-world pass executing 64-tree raytraced shadows, dynamic biome/weather/time
+ * atmosphere, volumetric god rays, contact AO, and optional experimental 3D-model/sub-voxel rays.
  */
 public final class VoxelRayRenderer {
     private static final VoxelTreeBuilder TREE_BUILDER = new VoxelTreeBuilder();
     private static final VoxelRayShaderProgram SHADERS = new VoxelRayShaderProgram();
+
+    // Smoothly lerped dynamic atmosphere colors so biome/weather/time transitions never snap
+    private static float curLitR = 1.0f, curLitG = 1.0f, curLitB = 1.0f;
+    private static float curShdR = 0.90f, curShdG = 0.92f, curShdB = 0.98f;
+    private static float curHazeR = 0.74f, curHazeG = 0.84f, curHazeB = 0.96f;
+    private static boolean paletteInitialized = false;
 
     private VoxelRayRenderer() {
     }
@@ -66,6 +85,257 @@ public final class VoxelRayRenderer {
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         TREE_BUILDER.destroy();
         SHADERS.destroy();
+        paletteInitialized = false;
+    }
+
+    private static int appendPosedEntityModelParts(
+            Entity entity, float partialTick, int accuracy,
+            float[] centers, float[] halfs, float[] rots, int count) {
+        int max = VoxelRayShaderProgram.MAX_MODEL_PARTS;
+        if (count >= max) return count;
+
+        Vec3 pos = entity.getPosition(partialTick);
+        float h = entity.getBbHeight();
+        float w = entity.getBbWidth();
+
+        float bodyYawDeg = (entity instanceof LivingEntity le)
+                ? Mth.rotLerp(partialTick, le.yBodyRotO, le.yBodyRot)
+                : Mth.rotLerp(partialTick, entity.yRotO, entity.getYRot());
+        float headYawDeg = (entity instanceof LivingEntity le)
+                ? Mth.rotLerp(partialTick, le.yHeadRotO, le.yHeadRot)
+                : bodyYawDeg;
+
+        float bodyRad = (float) Math.toRadians(bodyYawDeg);
+        float headRad = (float) Math.toRadians(headYawDeg);
+        float bc = Mth.cos(bodyRad), bs = Mth.sin(bodyRad);
+        float hc = Mth.cos(headRad), hs = Mth.sin(headRad);
+        // Right & forward axes for this entity's posed body orientation
+        float rx = -bc, rz = -bs;
+        float fx = -bs, fz = bc;
+
+        boolean humanoid = (entity instanceof Player) || (h >= 1.35f && h <= 2.95f && w <= 0.9f);
+        float walkSwing = 0.0f;
+        if (entity instanceof LivingEntity le) {
+            float wPos = le.walkAnimation.position(partialTick);
+            float wSpd = le.walkAnimation.speed(partialTick);
+            walkSwing = Mth.sin(wPos * 0.6662f) * 0.22f * wSpd;
+        }
+
+        if (humanoid) {
+            // Part 1: Head (posed by yHeadRot)
+            float headSize = h * 0.26f;
+            count = putPart(centers, halfs, rots, count,
+                    (float) pos.x, (float) pos.y + h - headSize * 0.5f, (float) pos.z,
+                    headSize * 0.5f, headSize * 0.5f, headSize * 0.5f, hc, hs);
+            // Part 2: Torso (posed by yBodyRot)
+            float torsoH = h * 0.37f;
+            float torsoY = (float) pos.y + h * 0.37f + torsoH * 0.5f;
+            count = putPart(centers, halfs, rots, count,
+                    (float) pos.x, torsoY, (float) pos.z,
+                    w * 0.42f, torsoH * 0.5f, w * 0.22f, bc, bs);
+
+            if (accuracy >= 1 && count + 2 <= max) {
+                // Parts 3 & 4: Swinging Left & Right Legs
+                float legH = h * 0.37f;
+                float legOffX = w * 0.21f;
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x + rx * legOffX + fx * walkSwing, (float) pos.y + legH * 0.5f, (float) pos.z + rz * legOffX + fz * walkSwing,
+                        w * 0.19f, legH * 0.5f, w * 0.19f, bc, bs);
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x - rx * legOffX - fx * walkSwing, (float) pos.y + legH * 0.5f, (float) pos.z - rz * legOffX - fz * walkSwing,
+                        w * 0.19f, legH * 0.5f, w * 0.19f, bc, bs);
+            }
+            if (accuracy >= 2 && count + 2 <= max) {
+                // Parts 5 & 6: Swinging Left & Right Arms
+                float armH = h * 0.36f;
+                float armOffX = w * 0.60f;
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x + rx * armOffX - fx * walkSwing, torsoY, (float) pos.z + rz * armOffX - fz * walkSwing,
+                        w * 0.17f, armH * 0.5f, w * 0.17f, bc, bs);
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x - rx * armOffX + fx * walkSwing, torsoY, (float) pos.z - rz * armOffX + fz * walkSwing,
+                        w * 0.17f, armH * 0.5f, w * 0.17f, bc, bs);
+            }
+        } else {
+            // Quadruped / non-humanoid / modded entity: posed body + head (plus legs on high accuracy)
+            float bodyY = (float) pos.y + h * 0.55f;
+            count = putPart(centers, halfs, rots, count,
+                    (float) pos.x, bodyY, (float) pos.z,
+                    w * 0.44f, h * 0.28f, w * 0.55f, bc, bs);
+            if (count < max) {
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x + fx * (w * 0.52f), (float) pos.y + h * 0.72f, (float) pos.z + fz * (w * 0.52f),
+                        w * 0.28f, h * 0.24f, w * 0.28f, hc, hs);
+            }
+            if (accuracy >= 2 && count + 2 <= max) {
+                float legH = h * 0.35f;
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x + fx * (w * 0.30f), (float) pos.y + legH * 0.5f, (float) pos.z + fz * (w * 0.30f),
+                        w * 0.34f, legH * 0.5f, w * 0.16f, bc, bs);
+                count = putPart(centers, halfs, rots, count,
+                        (float) pos.x - fx * (w * 0.30f), (float) pos.y + legH * 0.5f, (float) pos.z - fz * (w * 0.30f),
+                        w * 0.34f, legH * 0.5f, w * 0.16f, bc, bs);
+            }
+        }
+        return count;
+    }
+
+    private static int putPart(float[] centers, float[] halfs, float[] rots, int idx,
+                               float cx, float cy, float cz, float hx, float hy, float hz, float c, float s) {
+        if (idx >= VoxelRayShaderProgram.MAX_MODEL_PARTS) return idx;
+        centers[idx * 3] = cx;
+        centers[idx * 3 + 1] = cy;
+        centers[idx * 3 + 2] = cz;
+        halfs[idx * 3] = hx;
+        halfs[idx * 3 + 1] = hy;
+        halfs[idx * 3 + 2] = hz;
+        rots[idx * 2] = c;
+        rots[idx * 2 + 1] = s;
+        return idx + 1;
+    }
+
+    private static int collectComplexBlockSubBoxes(ClientLevel level, Vec3 camPos, float[] mins, float[] maxs) {
+        int count = 0;
+        int max = VoxelRayShaderProgram.MAX_COMPLEX_BOXES;
+        int cx = Mth.floor(camPos.x);
+        int cy = Mth.floor(camPos.y);
+        int cz = Mth.floor(camPos.z);
+        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+        int rad = 7;
+        for (int dy = -3; dy <= 5 && count < max; dy++) {
+            for (int dz = -rad; dz <= rad && count < max; dz++) {
+                for (int dx = -rad; dx <= rad && count < max; dx++) {
+                    mpos.set(cx + dx, cy + dy, cz + dz);
+                    BlockState st = level.getBlockState(mpos);
+                    if (st.isAir() || st.canOcclude()) continue;
+                    VoxelShape shape = st.getShape(level, mpos);
+                    if (shape.isEmpty()) continue;
+                    List<AABB> boxes = shape.toAabbs();
+                    // Only weird-shaped / partial blocks (stairs, slabs, fences, walls, modded multi-box shapes)
+                    if (boxes.size() == 1) {
+                        AABB b = boxes.get(0);
+                        if ((b.maxX - b.minX) > 0.98 && (b.maxY - b.minY) > 0.98 && (b.maxZ - b.minZ) > 0.98) {
+                            continue;
+                        }
+                    }
+                    for (AABB b : boxes) {
+                        if (count >= max) break;
+                        mins[count * 3] = (float) (mpos.getX() + b.minX);
+                        mins[count * 3 + 1] = (float) (mpos.getY() + b.minY);
+                        mins[count * 3 + 2] = (float) (mpos.getZ() + b.minZ);
+                        maxs[count * 3] = (float) (mpos.getX() + b.maxX);
+                        maxs[count * 3 + 1] = (float) (mpos.getY() + b.maxY);
+                        maxs[count * 3 + 2] = (float) (mpos.getZ() + b.maxZ);
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    private static void updateDynamicAtmosphere(ClientLevel level, BlockPos pos, float sunY, float rainLevel, float thunderLevel) {
+        float tintStrength = VoxelRayConfig.CLIENT.dynamicTintIntensity.get().floatValue();
+
+        // 1. Base biome palette
+        float bLitR = 1.02f, bLitG = 1.01f, bLitB = 0.98f;
+        float bShdR = 0.90f, bShdG = 0.93f, bShdB = 0.99f;
+        float bHazeR = 0.72f, bHazeG = 0.84f, bHazeB = 0.97f;
+
+        if (level.dimension().equals(Level.NETHER)) {
+            bLitR = 1.15f; bLitG = 0.86f; bLitB = 0.74f;
+            bShdR = 0.92f; bShdG = 0.78f; bShdB = 0.76f;
+            bHazeR = 0.42f; bHazeG = 0.14f; bHazeB = 0.10f;
+        } else if (level.dimension().equals(Level.END)) {
+            bLitR = 0.96f; bLitG = 0.92f; bLitB = 1.12f;
+            bShdR = 0.84f; bShdG = 0.82f; bShdB = 0.98f;
+            bHazeR = 0.18f; bHazeG = 0.12f; bHazeB = 0.28f;
+        } else {
+            Holder<Biome> bh = level.getBiome(pos);
+            float temp = bh.value().getBaseTemperature();
+            if (temp <= 0.15f || bh.is(BiomeTags.IS_TAIGA)) {
+                // Snowy / Cold / Glacial: crisp pale-blue daylight & arctic slate shadows
+                bLitR = 0.97f; bLitG = 1.01f; bLitB = 1.08f;
+                bShdR = 0.86f; bShdG = 0.93f; bShdB = 1.04f;
+                bHazeR = 0.76f; bHazeG = 0.87f; bHazeB = 0.99f;
+            } else if (temp >= 1.5f || bh.is(BiomeTags.IS_BADLANDS) || bh.is(BiomeTags.IS_SAVANNA)) {
+                // Hot / Desert / Badlands / Savanna: warm golden amber
+                bLitR = 1.10f; bLitG = 1.03f; bLitB = 0.91f;
+                bShdR = 0.95f; bShdG = 0.91f; bShdB = 0.92f;
+                bHazeR = 0.92f; bHazeG = 0.84f; bHazeB = 0.70f;
+            } else if (bh.is(BiomeTags.IS_JUNGLE) || bh.is(BiomeTags.IS_FOREST)) {
+                // Lush / Jungle / Forest: rich warm-emerald sunlit foliage
+                bLitR = 1.02f; bLitG = 1.05f; bLitB = 0.95f;
+                bShdR = 0.88f; bShdG = 0.94f; bShdB = 0.95f;
+                bHazeR = 0.68f; bHazeG = 0.83f; bHazeB = 0.86f;
+            }
+        }
+
+        // 2. Smooth continuous time-of-day modulation (sunrise yellow -> noon -> sunset orange -> night indigo)
+        long dayTick = Math.floorMod(level.getDayTime(), 24000L);
+        float morningDist = (dayTick >= 22400L) ? (24000L - dayTick) : dayTick;
+        float morningW = (dayTick >= 22400L || dayTick <= 2800L)
+                ? Mth.clamp(1.0f - Math.abs(morningDist - 500.0f) / 2300.0f, 0.0f, 1.0f) : 0.0f;
+        float sunsetW = (dayTick >= 11200L && dayTick <= 13600L)
+                ? Mth.clamp(1.0f - Math.abs(dayTick - 12400.0f) / 1200.0f, 0.0f, 1.0f) : 0.0f;
+        float nightW = Mth.clamp((-sunY + 0.05f) * 3.0f, 0.0f, 1.0f);
+
+        float tLitR = bLitR, tLitG = bLitG, tLitB = bLitB;
+        float tShdR = bShdR, tShdG = bShdG, tShdB = bShdB;
+        float tHazeR = bHazeR, tHazeG = bHazeG, tHazeB = bHazeB;
+
+        // Morning golden-yellow tint (applied to lit areas; shadowed areas stay clean)
+        tLitR = Mth.lerp(morningW, tLitR, tLitR * 1.16f);
+        tLitG = Mth.lerp(morningW, tLitG, tLitG * 1.12f);
+        tLitB = Mth.lerp(morningW, tLitB, tLitB * 0.86f);
+        tHazeR = Mth.lerp(morningW, tHazeR, 0.96f);
+        tHazeG = Mth.lerp(morningW, tHazeG, 0.86f);
+        tHazeB = Mth.lerp(morningW, tHazeB, 0.62f);
+
+        // Sunset warm orange tint (applied to lit areas; shadowed areas stay clean)
+        tLitR = Mth.lerp(sunsetW, tLitR, tLitR * 1.24f);
+        tLitG = Mth.lerp(sunsetW, tLitG, tLitG * 0.92f);
+        tLitB = Mth.lerp(sunsetW, tLitB, tLitB * 0.72f);
+        tHazeR = Mth.lerp(sunsetW, tHazeR, 0.94f);
+        tHazeG = Mth.lerp(sunsetW, tHazeG, 0.58f);
+        tHazeB = Mth.lerp(sunsetW, tHazeB, 0.42f);
+
+        // Night cool indigo moonlight
+        tLitR = Mth.lerp(nightW, tLitR, 0.88f);
+        tLitG = Mth.lerp(nightW, tLitG, 0.93f);
+        tLitB = Mth.lerp(nightW, tLitB, 1.08f);
+        tHazeR = Mth.lerp(nightW, tHazeR, 0.09f);
+        tHazeG = Mth.lerp(nightW, tHazeG, 0.12f);
+        tHazeB = Mth.lerp(nightW, tHazeB, 0.22f);
+
+        // 3. Weather modulation (Rain / Thunderstorm overcast slate)
+        float stormW = Mth.clamp(rainLevel * 0.75f + thunderLevel * 0.35f, 0.0f, 1.0f);
+        tLitR = Mth.lerp(stormW, tLitR, 0.91f);
+        tLitG = Mth.lerp(stormW, tLitG, 0.95f);
+        tLitB = Mth.lerp(stormW, tLitB, 1.03f);
+        tHazeR = Mth.lerp(stormW, tHazeR, Mth.lerp(nightW, 0.52f, 0.08f));
+        tHazeG = Mth.lerp(stormW, tHazeG, Mth.lerp(nightW, 0.58f, 0.10f));
+        tHazeB = Mth.lerp(stormW, tHazeB, Mth.lerp(nightW, 0.66f, 0.16f));
+
+        // Scale dynamic tint deviation by user intensity slider
+        tLitR = Mth.lerp(tintStrength, 1.0f, tLitR);
+        tLitG = Mth.lerp(tintStrength, 1.0f, tLitG);
+        tLitB = Mth.lerp(tintStrength, 1.0f, tLitB);
+        tShdR = Mth.lerp(tintStrength, 1.0f, tShdR);
+        tShdG = Mth.lerp(tintStrength, 1.0f, tShdG);
+        tShdB = Mth.lerp(tintStrength, 1.0f, tShdB);
+
+        float alpha = paletteInitialized ? 0.04f : 1.0f;
+        curLitR = Mth.lerp(alpha, curLitR, tLitR);
+        curLitG = Mth.lerp(alpha, curLitG, tLitG);
+        curLitB = Mth.lerp(alpha, curLitB, tLitB);
+        curShdR = Mth.lerp(alpha, curShdR, tShdR);
+        curShdG = Mth.lerp(alpha, curShdG, tShdG);
+        curShdB = Mth.lerp(alpha, curShdB, tShdB);
+        curHazeR = Mth.lerp(alpha, curHazeR, tHazeR);
+        curHazeG = Mth.lerp(alpha, curHazeG, tHazeG);
+        curHazeB = Mth.lerp(alpha, curHazeB, tHazeB);
+        paletteInitialized = true;
     }
 
     @SubscribeEvent
@@ -91,7 +361,6 @@ public final class VoxelRayRenderer {
         SHADERS.ensureInitialized(width, height, downscale);
         int voxelTexId = TREE_BUILDER.uploadIfDirty();
 
-        // Save key GL state
         int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
@@ -106,32 +375,25 @@ public final class VoxelRayRenderer {
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GL11.glDepthMask(false);
 
-        // 1. Blit current scene color to offscreen FBO (avoids glCopyTexSubImage2D format conversion on OpenLTW)
+        // 1. Blit current scene color to offscreen FBO
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainTarget.frameBufferId);
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, SHADERS.getSceneCopyFbo());
         GL30.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
 
-        // Compute sun direction & early-morning / sunset tint weights from day time
         float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(true);
         float sunAngle = level.getSunAngle(partialTick);
         float sunX = -Mth.sin(sunAngle);
         float sunY = Mth.cos(sunAngle);
         float sunZ = 0.18f;
         float dayFactor = Mth.clamp((sunY + 0.12f) * 3.0f, 0.0f, 1.0f);
+        float rainLevel = level.getRainLevel(partialTick);
+        float thunderLevel = level.getThunderLevel(partialTick);
 
-        long dayTick = Math.floorMod(level.getDayTime(), 24000L);
-        // Early morning (sunrise -> 2500 ticks): warm golden-yellow tint
-        float morningDist = (dayTick >= 22500L) ? (24000L - dayTick) : dayTick;
-        float morningFactor = (dayTick >= 22500L || dayTick <= 2800L)
-                ? Mth.clamp(1.0f - Math.abs(morningDist - 600.0f) / 2200.0f, 0.0f, 1.0f)
-                : 0.0f;
-        // Sunset (11200 -> 13600 ticks): warm orange tint
-        float sunsetFactor = (dayTick >= 11200L && dayTick <= 13600L)
-                ? Mth.clamp(1.0f - Math.abs(dayTick - 12400.0f) / 1200.0f, 0.0f, 1.0f)
-                : 0.0f;
+        Camera camera = event.getCamera();
+        Vec3 camPos = camera.getPosition();
+        updateDynamicAtmosphere(level, camera.getBlockPosition(), sunY, rainLevel, thunderLevel);
 
         if (sunY < 0.0f) {
-            // Moonlight fallback direction
             sunX = -sunX;
             sunY = -sunY;
         }
@@ -140,15 +402,21 @@ public final class VoxelRayRenderer {
         float sunDirY = sunY / sunLen;
         float sunDirZ = sunZ / sunLen;
 
-        Camera camera = event.getCamera();
-        Vec3 camPos = camera.getPosition();
+        Matrix4f projView = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
+        Matrix4f invProjView = new Matrix4f(projView).invert();
 
-        // Build inverse (Projection * ModelView) matrix
-        Matrix4f invProjView = new Matrix4f(event.getProjectionMatrix())
-                .mul(event.getModelViewMatrix())
-                .invert();
+        // Project sun direction onto screen UV for volumetric God Rays
+        Vector4f sunClip = new Vector4f(sunDirX * 100.0f, sunDirY * 100.0f, sunDirZ * 100.0f, 1.0f).mul(projView);
+        float sunScreenX = 0.5f, sunScreenY = 0.5f, sunVisible = 0.0f;
+        if (sunClip.w > 0.01f && dayFactor > 0.05f) {
+            sunScreenX = (sunClip.x / sunClip.w) * 0.5f + 0.5f;
+            sunScreenY = (sunClip.y / sunClip.w) * 0.5f + 0.5f;
+            if (sunScreenX >= -0.3f && sunScreenX <= 1.3f && sunScreenY >= -0.3f && sunScreenY <= 1.3f) {
+                sunVisible = dayFactor;
+            }
+        }
 
-        // 2. Render 1/9th-res 64-tree DDA shadow mask
+        // 2. Render downscaled 64-tree DDA shadow mask (+ optional experimental 3D model & weird block rays)
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getShadowFbo());
         GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
 
@@ -167,10 +435,6 @@ public final class VoxelRayRenderer {
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, voxelTexId);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_VoxelTree"), 1);
-
-        GL13.glActiveTexture(GL13.GL_TEXTURE2);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getPlayerSilhouetteTex());
-        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_PlayerSilhouette"), 2);
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer matBuf = stack.mallocFloat(16);
@@ -191,52 +455,72 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_MaxSteps"), VoxelRayConfig.CLIENT.maxRaySteps.get());
 
-        // Pixel-center-anchored player character silhouette shadow (rotated with player body yaw)
-        boolean playerShadowOn = VoxelRayConfig.CLIENT.enablePlayerShadow.get() && mc.player != null;
-        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnablePlayerShadow"), playerShadowOn ? 1 : 0);
-        if (playerShadowOn) {
-            Vec3 pPos = mc.player.getPosition(partialTick);
-            float bodyYawRad = (float) Math.toRadians(Mth.rotLerp(partialTick, mc.player.yBodyRotO, mc.player.yBodyRot));
-            // Minecraft yaw: forward = (-sin(yaw), 0, cos(yaw)), right = (-cos(yaw), 0, -sin(yaw))
-            float fwdX = -Mth.sin(bodyYawRad);
-            float fwdZ = Mth.cos(bodyYawRad);
-            float rightX = -Mth.cos(bodyYawRad);
-            float rightZ = -Mth.sin(bodyYawRad);
+        // Experimental: Posed 3D model targeted rays (Player &/or nearby Entities)
+        boolean playerRays = VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get();
+        boolean entityRays = VoxelRayConfig.CLIENT.enableEntityTargetedRays.get();
+        int modelPartCount = 0;
+        if ((playerRays || entityRays) && mc.player != null) {
+            float[] centers = new float[VoxelRayShaderProgram.MAX_MODEL_PARTS * 3];
+            float[] halfs = new float[VoxelRayShaderProgram.MAX_MODEL_PARTS * 3];
+            float[] rots = new float[VoxelRayShaderProgram.MAX_MODEL_PARTS * 2];
+            int acc = VoxelRayConfig.CLIENT.entityRayAccuracy.get();
 
-            float pHeight = mc.player.getBbHeight();
-            float pWidth = 1.0f; // Full arm-to-arm Steve silhouette width (16px = 1.0 block)
-            int detailTier = VoxelRayConfig.CLIENT.playerShadowDetail.get();
-            float detailW = switch (detailTier) {
-                case 0 -> 12.0f;
-                case 1 -> 20.0f;
-                case 2 -> 30.0f;
-                default -> 45.0f;
-            };
-            float detailH = switch (detailTier) {
-                case 0 -> 16.0f;
-                case 1 -> 28.0f;
-                case 2 -> 40.0f;
-                default -> 60.0f;
-            };
-
-            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerFoot"),
-                    (float) pPos.x, (float) pPos.y, (float) pPos.z);
-            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerRight"), rightX, 0.0f, rightZ);
-            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_PlayerFwd"), fwdX, 0.0f, fwdZ);
-            GL20.glUniform2f(GL20.glGetUniformLocation(rayProg, "u_PlayerSize"), pWidth, pHeight);
-            GL20.glUniform2f(GL20.glGetUniformLocation(rayProg, "u_PlayerDetailSize"), detailW, detailH);
+            if (playerRays) {
+                modelPartCount = appendPosedEntityModelParts(mc.player, partialTick, Math.max(1, acc),
+                        centers, halfs, rots, modelPartCount);
+            }
+            if (entityRays) {
+                double maxDist = VoxelRayConfig.CLIENT.entityRayChunkRadius.get() * 16.0;
+                double maxDist2 = maxDist * maxDist;
+                boolean allowModded = VoxelRayConfig.CLIENT.includeModdedEntities.get();
+                List<Entity> candidates = new ArrayList<>();
+                for (Entity e : level.entitiesForRendering()) {
+                    if (e == mc.player || !e.isAlive() || e.isInvisible()) continue;
+                    if (e.distanceToSqr(camPos) > maxDist2) continue;
+                    if (!allowModded) {
+                        ResourceLocation id = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
+                        if (!"minecraft".equals(id.getNamespace())) continue;
+                    }
+                    candidates.add(e);
+                }
+                candidates.sort(Comparator.comparingDouble(e -> e.distanceToSqr(camPos)));
+                for (Entity e : candidates) {
+                    if (modelPartCount >= VoxelRayShaderProgram.MAX_MODEL_PARTS) break;
+                    modelPartCount = appendPosedEntityModelParts(e, partialTick, acc,
+                            centers, halfs, rots, modelPartCount);
+                }
+            }
+            if (modelPartCount > 0) {
+                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_ModelCenter"), centers);
+                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_ModelHalf"), halfs);
+                GL20.glUniform2fv(GL20.glGetUniformLocation(rayProg, "u_ModelRot"), rots);
+            }
         }
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_ModelPartCount"), modelPartCount);
+
+        // Experimental (Non-Recommended): Targeted sub-voxel boxes for weird-shaped blocks
+        int subBoxCount = 0;
+        if (VoxelRayConfig.CLIENT.enableComplexBlockRays.get()) {
+            float[] mins = new float[VoxelRayShaderProgram.MAX_COMPLEX_BOXES * 3];
+            float[] maxs = new float[VoxelRayShaderProgram.MAX_COMPLEX_BOXES * 3];
+            subBoxCount = collectComplexBlockSubBoxes(level, camPos, mins, maxs);
+            if (subBoxCount > 0) {
+                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_SubBoxMin"), mins);
+                GL20.glUniform3fv(GL20.glGetUniformLocation(rayProg, "u_SubBoxMax"), maxs);
+            }
+        }
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SubBoxCount"), subBoxCount);
 
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // Unbind depth & voxel textures BEFORE running adapt/composite passes (prevents Mali feedback loop!)
+        // Unbind depth & voxel textures before adapt/composite passes
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
 
-        // 2b. 1x1 smooth shadow-adaptation pass (disables darkening smoothly when entire screen is in shadow)
+        // 2b. 1x1 smooth shadow-adaptation pass
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getNextAdaptFbo());
         GL11.glViewport(0, 0, 1, 1);
         GL20.glUseProgram(adaptProg);
@@ -256,7 +540,7 @@ public final class VoxelRayRenderer {
         int currentAdaptTex = SHADERS.getCurrentAdaptTex();
         SHADERS.advanceAdapt();
 
-        // 3. Soft upscale + morning/sunset tint + color grading pass back into mainRenderTarget
+        // 3. Composite + Dynamic Atmosphere + Fancy Shader Effects back into mainRenderTarget
         mainTarget.bindWrite(true);
         GL11.glViewport(0, 0, width, height);
 
@@ -280,26 +564,33 @@ public final class VoxelRayRenderer {
 
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_ShadowStrength"),
                 VoxelRayConfig.CLIENT.shadowStrength.get().floatValue());
-        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_ShadowTint"),
-                VoxelRayConfig.CLIENT.shadowTintR.get().floatValue(),
-                VoxelRayConfig.CLIENT.shadowTintG.get().floatValue(),
-                VoxelRayConfig.CLIENT.shadowTintB.get().floatValue());
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunWarmth"),
-                VoxelRayConfig.CLIENT.sunWarmth.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_DayFactor"), dayFactor);
-        float tintMult = VoxelRayConfig.CLIENT.timeTintIntensity.get().floatValue();
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_MorningFactor"), morningFactor * tintMult);
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunsetFactor"), sunsetFactor * tintMult);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_RainLevel"), rainLevel);
+        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicLitTint"), curLitR, curLitG, curLitB);
+        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicShadowTint"), curShdR, curShdG, curShdB);
+        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicHazeColor"), curHazeR, curHazeG, curHazeB);
+        GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_SunScreenPos"), sunScreenX, sunScreenY);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunVisible"), sunVisible);
+
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_SoftShadowBlur"),
                 VoxelRayConfig.CLIENT.softShadowEdgeBlur.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableGodRays"),
+                VoxelRayConfig.CLIENT.enableGodRays.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableContactAo"),
+                VoxelRayConfig.CLIENT.enableContactAo.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableBloom"),
                 VoxelRayConfig.CLIENT.enableBloom.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAtmoHaze"),
                 VoxelRayConfig.CLIENT.enableAtmoHaze.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableWetSheen"),
+                VoxelRayConfig.CLIENT.enableWetSheen.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableSubtleDof"),
+                VoxelRayConfig.CLIENT.enableSubtleDof.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableVignette"),
                 VoxelRayConfig.CLIENT.enableVignette.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAces"),
                 VoxelRayConfig.CLIENT.enableAcesTonemap.get() ? 1 : 0);
+
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Exposure"),
                 VoxelRayConfig.CLIENT.exposure.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Contrast"),
@@ -311,7 +602,7 @@ public final class VoxelRayRenderer {
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // Restore GL state cleanly for HUD / Sodium
+        // Restore GL state cleanly
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL30.glBindVertexArray(prevVao);
         GL20.glUseProgram(prevProgram);
@@ -330,6 +621,7 @@ public final class VoxelRayRenderer {
                         .then(Commands.literal("toggle").executes(ctx -> {
                             boolean next = !VoxelRayConfig.CLIENT.enabled.get();
                             VoxelRayConfig.CLIENT.enabled.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
                             ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay " + (next ? "enabled" : "disabled")), false);
                             return 1;
                         }))
@@ -343,21 +635,14 @@ public final class VoxelRayRenderer {
                                     int px = IntegerArgumentType.getInteger(ctx, "pixels");
                                     VoxelRayConfig.CLIENT.downscaleFactor.set(px);
                                     VoxelRayConfig.CLIENT_SPEC.save();
-                                    ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay ray resolution set to " + px + "x" + px + " pixels per ray."), false);
+                                    ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay ray grid set to " + px + "x" + px + " px."), false);
                                     return 1;
                                 })))
-                        .then(Commands.literal("playershadow").executes(ctx -> {
-                            boolean next = !VoxelRayConfig.CLIENT.enablePlayerShadow.get();
-                            VoxelRayConfig.CLIENT.enablePlayerShadow.set(next);
-                            VoxelRayConfig.CLIENT_SPEC.save();
-                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay player silhouette shadow " + (next ? "enabled" : "disabled")), false);
-                            return 1;
-                        }))
                         .then(Commands.literal("sunmode").executes(ctx -> {
                             boolean next = !VoxelRayConfig.CLIENT.perAreaSun.get();
                             VoxelRayConfig.CLIENT.perAreaSun.set(next);
                             VoxelRayConfig.CLIENT_SPEC.save();
-                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay sun mode: " + (next ? "Per-Area (World)" : "Parallel (Flat)")), false);
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay sun mode: " + (next ? "Per-Area" : "Parallel")), false);
                             return 1;
                         }))
                         .then(Commands.literal("edgeblur").executes(ctx -> {
@@ -365,16 +650,6 @@ public final class VoxelRayRenderer {
                             VoxelRayConfig.CLIENT.softShadowEdgeBlur.set(next);
                             VoxelRayConfig.CLIENT_SPEC.save();
                             ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay shadow edge blur " + (next ? "enabled" : "disabled")), false);
-                            return 1;
-                        }))
-                        .then(Commands.literal("status").executes(ctx -> {
-                            ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                                    "VoxelRay active=%s | Grid=%dx%d chunks | Sections=%d | Block=%dx%d",
-                                    VoxelRayConfig.isActive(),
-                                    TREE_BUILDER.getGridDiameter(), TREE_BUILDER.getGridDiameter(),
-                                    TREE_BUILDER.getBuiltSectionCount(),
-                                    VoxelRayConfig.CLIENT.downscaleFactor.get(),
-                                    VoxelRayConfig.CLIENT.downscaleFactor.get())), false);
                             return 1;
                         }))
                         .then(Commands.literal("preset")

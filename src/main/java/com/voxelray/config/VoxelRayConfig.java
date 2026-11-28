@@ -25,44 +25,58 @@ public final class VoxelRayConfig {
             case "potato" -> {
                 CLIENT.downscaleFactor.set(4);
                 CLIENT.maxRaySteps.set(24);
-                CLIENT.enablePlayerShadow.set(false);
-                CLIENT.playerShadowDetail.set(0);
                 CLIENT.softShadowEdgeBlur.set(false);
+                CLIENT.enableGodRays.set(false);
+                CLIENT.enableContactAo.set(false);
                 CLIENT.enableBloom.set(false);
                 CLIENT.enableAtmoHaze.set(false);
+                CLIENT.enableWetSheen.set(false);
+                CLIENT.enableSubtleDof.set(false);
                 CLIENT.enableVignette.set(false);
                 CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enablePlayerTargetedRays.set(false);
+                CLIENT.enableEntityTargetedRays.set(false);
+                CLIENT.enableComplexBlockRays.set(false);
             }
             case "less_potato", "lesspotato" -> {
                 CLIENT.downscaleFactor.set(3);
                 CLIENT.maxRaySteps.set(36);
-                CLIENT.enablePlayerShadow.set(true);
-                CLIENT.playerShadowDetail.set(0);
                 CLIENT.softShadowEdgeBlur.set(false);
+                CLIENT.enableGodRays.set(false);
+                CLIENT.enableContactAo.set(true);
                 CLIENT.enableBloom.set(false);
                 CLIENT.enableAtmoHaze.set(true);
+                CLIENT.enableWetSheen.set(true);
+                CLIENT.enableSubtleDof.set(false);
                 CLIENT.enableVignette.set(false);
                 CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enablePlayerTargetedRays.set(false);
+                CLIENT.enableEntityTargetedRays.set(false);
+                CLIENT.enableComplexBlockRays.set(false);
             }
             case "optimized" -> {
                 CLIENT.downscaleFactor.set(3);
                 CLIENT.maxRaySteps.set(48);
-                CLIENT.enablePlayerShadow.set(true);
-                CLIENT.playerShadowDetail.set(2);
                 CLIENT.softShadowEdgeBlur.set(false);
+                CLIENT.enableGodRays.set(true);
+                CLIENT.enableContactAo.set(true);
                 CLIENT.enableBloom.set(true);
                 CLIENT.enableAtmoHaze.set(true);
+                CLIENT.enableWetSheen.set(true);
+                CLIENT.enableSubtleDof.set(false);
                 CLIENT.enableVignette.set(false);
                 CLIENT.enableAcesTonemap.set(true);
             }
             case "least_potato", "leastpotato" -> {
                 CLIENT.downscaleFactor.set(1);
                 CLIENT.maxRaySteps.set(64);
-                CLIENT.enablePlayerShadow.set(true);
-                CLIENT.playerShadowDetail.set(3);
                 CLIENT.softShadowEdgeBlur.set(true);
+                CLIENT.enableGodRays.set(true);
+                CLIENT.enableContactAo.set(true);
                 CLIENT.enableBloom.set(true);
                 CLIENT.enableAtmoHaze.set(true);
+                CLIENT.enableWetSheen.set(true);
+                CLIENT.enableSubtleDof.set(true);
                 CLIENT.enableVignette.set(true);
                 CLIENT.enableAcesTonemap.set(true);
             }
@@ -75,25 +89,34 @@ public final class VoxelRayConfig {
     }
 
     public static final class Client {
+        // Core raytracing
         public final ModConfigSpec.BooleanValue enabled;
         public final ModConfigSpec.IntValue voxelChunkRadius;
         public final ModConfigSpec.IntValue downscaleFactor;
         public final ModConfigSpec.IntValue maxRaySteps;
         public final ModConfigSpec.BooleanValue perAreaSun;
-        public final ModConfigSpec.BooleanValue enablePlayerShadow;
-        public final ModConfigSpec.IntValue playerShadowDetail;
         public final ModConfigSpec.BooleanValue softShadowEdgeBlur;
 
-        public final ModConfigSpec.DoubleValue shadowStrength;
-        public final ModConfigSpec.DoubleValue shadowTintR;
-        public final ModConfigSpec.DoubleValue shadowTintG;
-        public final ModConfigSpec.DoubleValue shadowTintB;
-        public final ModConfigSpec.DoubleValue sunWarmth;
-        public final ModConfigSpec.DoubleValue timeTintIntensity;
+        // Experimental / Unrecommended targeted 3D-model & sub-voxel rays
+        public final ModConfigSpec.BooleanValue enablePlayerTargetedRays;
+        public final ModConfigSpec.BooleanValue enableEntityTargetedRays;
+        public final ModConfigSpec.IntValue entityRayAccuracy;
+        public final ModConfigSpec.IntValue entityRayChunkRadius;
+        public final ModConfigSpec.BooleanValue includeModdedEntities;
+        public final ModConfigSpec.BooleanValue enableComplexBlockRays;
 
+        // Fancy shader effects
+        public final ModConfigSpec.BooleanValue enableGodRays;
+        public final ModConfigSpec.BooleanValue enableContactAo;
         public final ModConfigSpec.BooleanValue enableBloom;
         public final ModConfigSpec.BooleanValue enableAtmoHaze;
+        public final ModConfigSpec.BooleanValue enableWetSheen;
+        public final ModConfigSpec.BooleanValue enableSubtleDof;
         public final ModConfigSpec.BooleanValue enableVignette;
+
+        // Dynamic atmosphere & color tuning
+        public final ModConfigSpec.DoubleValue shadowStrength;
+        public final ModConfigSpec.DoubleValue dynamicTintIntensity;
         public final ModConfigSpec.BooleanValue enableAcesTonemap;
         public final ModConfigSpec.DoubleValue exposure;
         public final ModConfigSpec.DoubleValue contrast;
@@ -103,7 +126,7 @@ public final class VoxelRayConfig {
         Client(ModConfigSpec.Builder builder) {
             builder.push("raytracing");
             enabled = builder
-                    .comment("Enable VoxelRay 64-tree raytraced shadows and color grading.")
+                    .comment("Enable VoxelRay 64-tree raytraced shadows and dynamic atmosphere.")
                     .define("enabled", true);
             voxelChunkRadius = builder
                     .comment("Chunk radius around the player to index into the 64-tree (default 6 = 13x13 chunks).")
@@ -115,26 +138,53 @@ public final class VoxelRayConfig {
                     .comment("Maximum 64-tree DDA steps per ray.")
                     .defineInRange("maxRaySteps", 48, 16, 96);
             perAreaSun = builder
-                    .comment("If true, each world area computes its own sun angle from a fixed world-space sky position (never moves with the player). If false, uses a flat parallel sun vector.")
+                    .comment("If true, each world area computes where the sun sits in the sky for that area (never moves with the player).")
                     .define("perAreaSun", true);
-            enablePlayerShadow = builder
-                    .comment("Project the 30x40 pixel-center player character silhouette shadow opposite the sun.")
-                    .define("enablePlayerShadow", true);
-            playerShadowDetail = builder
-                    .comment("Player silhouette grid detail: 0 = Low (12x16), 1 = Medium (20x28), 2 = High (30x40), 3 = Ultra (45x60).")
-                    .defineInRange("playerShadowDetail", 2, 0, 3);
             softShadowEdgeBlur = builder
                     .comment("Blur only the boundary where shadow and light meet (OFF by default).")
                     .define("softShadowEdgeBlur", false);
             builder.pop();
 
+            builder.push("experimental_unrecommended");
+            enablePlayerTargetedRays = builder
+                    .comment("[EXPERIMENTAL / UNRECOMMENDED] Sun shoots targeted rays through the player's posed 3D model limbs/head at their exact angle to cast shadows.")
+                    .define("enablePlayerTargetedRays", false);
+            enableEntityTargetedRays = builder
+                    .comment("[EXPERIMENTAL / UNRECOMMENDED] Sun shoots targeted rays through posed 3D models of nearby entities.")
+                    .define("enableEntityTargetedRays", false);
+            entityRayAccuracy = builder
+                    .comment("Entity 3D model ray accuracy: 0 = Low (2 parts), 1 = Medium (4 parts), 2 = High (full 6-part articulated pose).")
+                    .defineInRange("entityRayAccuracy", 1, 0, 2);
+            entityRayChunkRadius = builder
+                    .comment("Chunk radius around the player to trace entity 3D models (1-6 chunks).")
+                    .defineInRange("entityRayChunkRadius", 2, 1, 6);
+            includeModdedEntities = builder
+                    .comment("Include non-vanilla (modded) entities in targeted 3D-model shadow rays.")
+                    .define("includeModdedEntities", false);
+            enableComplexBlockRays = builder
+                    .comment("[NON-RECOMMENDED - HIGH POWER COST] Shoot targeted sun rays against exact sub-voxel shapes of weird-shaped blocks (stairs, fences, slabs, modded shapes).")
+                    .define("enableComplexBlockRays", false);
+            builder.pop();
+
             builder.push("fancy_effects");
+            enableGodRays = builder
+                    .comment("Volumetric screen-space sun shafts / god rays streaming through trees and overhangs.")
+                    .define("enableGodRays", true);
+            enableContactAo = builder
+                    .comment("Lightweight depth-based ambient occlusion in corners and crevices.")
+                    .define("enableContactAo", true);
             enableBloom = builder
                     .comment("Subtle warm bloom glow on bright sunlit highlights.")
                     .define("enableBloom", true);
             enableAtmoHaze = builder
-                    .comment("Gentle atmospheric distance haze on far terrain.")
+                    .comment("Dynamic biome/weather/time atmospheric distance haze.")
                     .define("enableAtmoHaze", true);
+            enableWetSheen = builder
+                    .comment("Glossy sky-reflection sheen on ground surfaces during rain.")
+                    .define("enableWetSheen", true);
+            enableSubtleDof = builder
+                    .comment("Gentle cinematic softening of distant horizon pixels.")
+                    .define("enableSubtleDof", false);
             enableVignette = builder
                     .comment("Subtle cinematic screen-edge vignette.")
                     .define("enableVignette", false);
@@ -142,25 +192,18 @@ public final class VoxelRayConfig {
 
             builder.push("color_tuning");
             shadowStrength = builder
-                    .comment("Non-stackable shadow darkening strength (default 0.44 = 44% darkening).")
+                    .comment("Non-stackable shadow darkening strength (default 0.44 = 44%).")
                     .defineInRange("shadowStrength", 0.44, 0.0, 0.85);
-            shadowTintR = builder.defineInRange("shadowTintR", 0.72, 0.2, 1.2);
-            shadowTintG = builder.defineInRange("shadowTintG", 0.80, 0.2, 1.2);
-            shadowTintB = builder.defineInRange("shadowTintB", 0.96, 0.2, 1.4);
-            sunWarmth = builder
-                    .comment("Warm sunlight boost on lit surfaces.")
-                    .defineInRange("sunWarmth", 0.16, 0.0, 0.60);
-            timeTintIntensity = builder
-                    .comment("Strength of early-morning yellow and sunset orange tint on lit areas (0.0 to 1.5).")
-                    .defineInRange("timeTintIntensity", 1.0, 0.0, 1.5);
-
+            dynamicTintIntensity = builder
+                    .comment("Intensity of dynamic biome + weather + time-of-day atmospheric tinting (0.0 to 1.5).")
+                    .defineInRange("dynamicTintIntensity", 1.0, 0.0, 1.5);
             enableAcesTonemap = builder
-                    .comment("Apply ACES filmic tone mapping for crisp highlights and natural shadows.")
+                    .comment("Apply ACES filmic tone mapping.")
                     .define("enableAcesTonemap", true);
-            exposure = builder.defineInRange("exposure", 1.06, 0.5, 2.0);
+            exposure = builder.defineInRange("exposure", 1.05, 0.5, 2.0);
             contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
             saturation = builder.defineInRange("saturation", 1.08, 0.5, 1.6);
-            vibrance = builder.defineInRange("vibrance", 0.18, 0.0, 0.8);
+            vibrance = builder.defineInRange("vibrance", 0.16, 0.0, 0.8);
             builder.pop();
         }
     }

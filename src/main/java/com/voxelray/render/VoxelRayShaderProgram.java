@@ -3,22 +3,18 @@ package com.voxelray.render;
 import com.voxelray.VoxelRayMod;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
-import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
-import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
-import org.lwjgl.system.MemoryUtil;
-
-import com.mojang.blaze3d.platform.NativeImage;
-import java.io.InputStream;
-import java.nio.ByteBuffer;
 
 /**
  * Manages GLSL 330 core shader programs, RGBA8 shadow FBO, 1x1 smooth shadow-adaptation FBOs,
- * 30x40 player silhouette texture, and scene copy FBO for VoxelRay (OpenLTW / Mali-G615 safe).
+ * and scene copy FBO for VoxelRay (OpenLTW / Mali-G615 safe).
  */
 public final class VoxelRayShaderProgram {
+    public static final int MAX_MODEL_PARTS = 48;
+    public static final int MAX_COMPLEX_BOXES = 48;
+
     private static final String FULLSCREEN_VERT = """
             #version 330 core
             layout(location = 0) in vec2 aPos;
@@ -36,7 +32,6 @@ public final class VoxelRayShaderProgram {
 
             uniform sampler2D u_SceneDepth;
             uniform sampler2D u_VoxelTree;
-            uniform sampler2D u_PlayerSilhouette;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
             uniform vec3 u_SunDir;
@@ -46,12 +41,16 @@ public final class VoxelRayShaderProgram {
             uniform int u_SectionHeight;
             uniform int u_MaxSteps;
 
-            uniform int u_EnablePlayerShadow;
-            uniform vec3 u_PlayerFoot;
-            uniform vec3 u_PlayerRight;
-            uniform vec3 u_PlayerFwd;
-            uniform vec2 u_PlayerSize;       // (width=1.0, height=1.80)
-            uniform vec2 u_PlayerDetailSize; // e.g. (30.0, 40.0)
+            // Experimental: Sun-targeted 3D posed model parts (oriented boxes: center, halfExtents, yawCos/yawSin/pitchSin/pitchCos)
+            uniform int u_ModelPartCount;
+            uniform vec3 u_ModelCenter[48];
+            uniform vec3 u_ModelHalf[48];
+            uniform vec2 u_ModelRot[48]; // (cosYaw, sinYaw)
+
+            // Experimental (Non-Recommended): Targeted sub-voxel boxes for weird-shaped blocks
+            uniform int u_SubBoxCount;
+            uniform vec3 u_SubBoxMin[48];
+            uniform vec3 u_SubBoxMax[48];
 
             uint fetchU32(int idx32) {
                 vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
@@ -118,40 +117,26 @@ public final class VoxelRayShaderProgram {
                 return testBit64(leaf, lBit);
             }
 
-            // Intersects a ray toward the sun with the player's body-anchored 30x40 PNG silhouette plane.
-            // Uses exact pixel-center quantization at u_PlayerDetailSize so every body part (right hand,
-            // head, torso, legs) stays permanently anchored to the player's body orientation.
-            bool hitsPlayerSilhouette(vec3 ro, vec3 rd) {
-                // Plane passes through player body center, normal = player's forward vector (with fallback when sun is edge-on)
-                vec3 bodyCenter = u_PlayerFoot + vec3(0.0, u_PlayerSize.y * 0.5, 0.0);
-                vec3 planeN = u_PlayerFwd;
-                float denom = dot(rd, planeN);
-                // If sun is nearly parallel to the player's front/back plane, intersect a thin depth slab
-                // aligned to the player's torso thickness (0.25 blocks)
-                if (abs(denom) < 0.18) {
-                    vec3 horizSun = normalize(vec3(rd.x, 0.0, rd.z) + vec3(1e-5, 0.0, 0.0));
-                    planeN = horizSun;
-                    denom = dot(rd, planeN);
-                    if (abs(denom) < 1e-4) return false;
-                }
-                float t = dot(bodyCenter - ro, planeN) / denom;
-                if (t < 0.03 || t > 26.0) {
-                    return false;
-                }
-                vec3 hit = ro + rd * t;
-                vec3 rel = hit - u_PlayerFoot;
+            bool intersectAABB(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float maxDist) {
+                vec3 inv = 1.0 / mix(rd, vec3(1e-5), lessThan(abs(rd), vec3(1e-5)));
+                vec3 t0 = (bmin - ro) * inv;
+                vec3 t1 = (bmax - ro) * inv;
+                vec3 tmin = min(t0, t1);
+                vec3 tmax = max(t0, t1);
+                float tNear = max(max(tmin.x, tmin.y), tmin.z);
+                float tFar = min(min(tmax.x, tmax.y), tmax.z);
+                return tFar >= max(tNear, 0.02) && tNear < maxDist;
+            }
 
-                // Project onto player's fixed body-right axis and world-up axis
-                float localX = dot(rel, u_PlayerRight);
-                float localY = rel.y;
-                float u = localX / u_PlayerSize.x + 0.5;
-                float v = 1.0 - (localY / u_PlayerSize.y); // 0 = top of head, 1 = feet
-                if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) {
-                    return false;
-                }
-                // Quantize to the exact center of each pixel in the chosen detail grid (e.g. 30x40)
-                vec2 cellCenterUv = (floor(vec2(u, v) * u_PlayerDetailSize) + 0.5) / u_PlayerDetailSize;
-                return texture(u_PlayerSilhouette, cellCenterUv).a > 0.5;
+            // Tests if a sun ray passes through an oriented 3D model part (yaw-rotated box)
+            bool intersectOrientedModelPart(vec3 ro, vec3 rd, vec3 center, vec3 halfExt, vec2 rot) {
+                vec3 rel = ro - center;
+                float c = rot.x;
+                float s = rot.y;
+                // Rotate ray origin & direction into the model part's local space
+                vec3 lro = vec3(rel.x * c + rel.z * s, rel.y, -rel.x * s + rel.z * c);
+                vec3 lrd = vec3(rd.x * c + rd.z * s, rd.y, -rd.x * s + rd.z * c);
+                return intersectAABB(lro, lrd, -halfExt, halfExt, 28.0);
             }
 
             void main() {
@@ -167,7 +152,6 @@ public final class VoxelRayShaderProgram {
                 worldRel.xyz /= worldRel.w;
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
 
-                // Reconstruct approximate surface normal from screen-space derivatives
                 vec3 dpdx = dFdx(worldPos);
                 vec3 dpdy = dFdy(worldPos);
                 vec3 rawN = cross(dpdx, dpdy);
@@ -177,8 +161,6 @@ public final class VoxelRayShaderProgram {
                     normal = -normal;
                 }
 
-                // Per-Area Sun: each world region computes where the sun sits in the sky for *that* area
-                // at the current time of day (anchored to world coords, NEVER moving with the player/camera).
                 vec3 dir;
                 if (u_PerAreaSun == 1) {
                     vec2 areaOriginXZ = floor(worldPos.xz / 512.0) * 512.0 + 256.0;
@@ -189,6 +171,7 @@ public final class VoxelRayShaderProgram {
                 }
                 float ndotl = dot(normal, dir);
 
+                // Ray state: 1.0 = unobstructed sunlight, 0.0 = attenuated/shadowed (non-stackable)
                 float shadowVal = 1.0;
                 if (ndotl <= 0.04) {
                     shadowVal = 0.0;
@@ -225,14 +208,29 @@ public final class VoxelRayShaderProgram {
                         }
                     }
 
-                    // Non-stackable pixel-exact player silhouette shadow
-                    if (u_EnablePlayerShadow == 1 && shadowVal > 0.5) {
-                        if (hitsPlayerSilhouette(rayPos, dir)) {
-                            shadowVal = 0.0;
+                    // Experimental: Sun rays passing through posed 3D player/entity model parts change value & leave a shadow
+                    if (shadowVal > 0.5 && u_ModelPartCount > 0) {
+                        for (int m = 0; m < u_ModelPartCount; m++) {
+                            if (intersectOrientedModelPart(rayPos, dir, u_ModelCenter[m], u_ModelHalf[m], u_ModelRot[m])) {
+                                shadowVal = 0.0;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Experimental (Non-Recommended): Targeted sun rays for weird-shaped sub-voxel blocks
+                    if (shadowVal > 0.5 && u_SubBoxCount > 0) {
+                        for (int b = 0; b < u_SubBoxCount; b++) {
+                            if (intersectAABB(rayPos, dir, u_SubBoxMin[b], u_SubBoxMax[b], 20.0)) {
+                                shadowVal = 0.0;
+                                break;
+                            }
                         }
                     }
                 }
-                outShadow = vec4(shadowVal, 1.0, clamp(depth, 0.0, 1.0), 1.0);
+                // r = shadow, g = isWorldSurface, b = depth, a = upwardNormal (for rain wet sheen)
+                float upMask = clamp(normal.y, 0.0, 1.0);
+                outShadow = vec4(shadowVal, 1.0, clamp(depth, 0.0, 1.0), upMask);
             }
             """;
 
@@ -279,17 +277,27 @@ public final class VoxelRayShaderProgram {
             uniform sampler2D u_AdaptTex;
             uniform vec2 u_ShadowTexelSize;
 
+            // Dynamic biome + weather + time-of-day atmosphere
             uniform float u_ShadowStrength;
-            uniform vec3 u_ShadowTint;
-            uniform float u_SunWarmth;
             uniform float u_DayFactor;
-            uniform float u_MorningFactor;
-            uniform float u_SunsetFactor;
+            uniform float u_RainLevel;
+            uniform vec3 u_DynamicLitTint;
+            uniform vec3 u_DynamicShadowTint;
+            uniform vec3 u_DynamicHazeColor;
+            uniform vec2 u_SunScreenPos;
+            uniform float u_SunVisible;
+
+            // Fancy shader toggles
             uniform int u_SoftShadowBlur;
+            uniform int u_EnableGodRays;
+            uniform int u_EnableContactAo;
             uniform int u_EnableBloom;
             uniform int u_EnableAtmoHaze;
+            uniform int u_EnableWetSheen;
+            uniform int u_EnableSubtleDof;
             uniform int u_EnableVignette;
             uniform int u_EnableAces;
+
             uniform float u_Exposure;
             uniform float u_Contrast;
             uniform float u_Saturation;
@@ -304,10 +312,24 @@ public final class VoxelRayShaderProgram {
                 vec4 centerMask = texture(u_ShadowMask, vUv);
                 vec3 color = scene.rgb;
 
+                // Optional subtle distant horizon DOF softening
+                if (u_EnableSubtleDof == 1 && centerMask.g > 0.5 && centerMask.b > 0.96) {
+                    float dofAmt = smoothstep(0.96, 0.996, centerMask.b) * 0.45;
+                    vec2 dStep = u_ShadowTexelSize * 0.65;
+                    vec3 blurCol = (
+                        texture(u_SceneColor, clamp(vUv + vec2( dStep.x,  dStep.y), vec2(0.001), vec2(0.999))).rgb +
+                        texture(u_SceneColor, clamp(vUv + vec2(-dStep.x,  dStep.y), vec2(0.001), vec2(0.999))).rgb +
+                        texture(u_SceneColor, clamp(vUv + vec2( dStep.x, -dStep.y), vec2(0.001), vec2(0.999))).rgb +
+                        texture(u_SceneColor, clamp(vUv + vec2(-dStep.x, -dStep.y), vec2(0.001), vec2(0.999))).rgb
+                    ) * 0.25;
+                    color = mix(color, blurCol, dofAmt);
+                }
+
                 if (centerMask.g > 0.5) {
                     float adaptEnable = texture(u_AdaptTex, vec2(0.5)).r;
-                    // Direct 1:1 non-stackable shadow strength (user-configurable, default 44%)
-                    float effStrength = clamp(u_ShadowStrength * adaptEnable, 0.0, 0.85);
+                    // Overcast rain softens direct sun shadows naturally
+                    float weatherShadowMult = 1.0 - u_RainLevel * 0.60;
+                    float effStrength = clamp(u_ShadowStrength * adaptEnable * weatherShadowMult, 0.0, 0.85);
 
                     vec2 offsets[4] = vec2[4](
                         vec2(-0.5, -0.5), vec2(0.5, -0.5),
@@ -317,10 +339,15 @@ public final class VoxelRayShaderProgram {
                     float sumS = 0.0;
                     float minS = 1.0;
                     float maxS = 0.0;
+                    float depthDiffSum = 0.0;
                     for (int i = 0; i < 4; i++) {
                         vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
                         vec4 m = texture(u_ShadowMask, suv);
-                        float w = m.g * exp(-abs(centerMask.b - m.b) * 180.0);
+                        float dd = centerMask.b - m.b;
+                        if (dd > 0.0004 && dd < 0.015) {
+                            depthDiffSum += dd;
+                        }
+                        float w = m.g * exp(-abs(dd) * 180.0);
                         sumS += m.r * w;
                         sumW += w;
                         minS = min(minS, m.r);
@@ -346,24 +373,47 @@ public final class VoxelRayShaderProgram {
                             shadow = bSumS / bSumW;
                         }
                     }
+
+                    // Non-stackable contact AO in corners/crevices (only deepens lit crevices slightly)
                     float litMask = mix(1.0, shadow, u_DayFactor);
+                    if (u_EnableContactAo == 1) {
+                        float ao = clamp(depthDiffSum * 22.0, 0.0, 0.28);
+                        litMask = min(litMask, 1.0 - ao);
+                    }
 
-                    // Shadowed areas: single non-stackable darkening pass (removes morning/sunset tint)
-                    vec3 subtleShadowTint = mix(vec3(1.0), u_ShadowTint, 0.22);
-                    vec3 shaded = color * subtleShadowTint * (1.0 - effStrength);
-
-                    // Lit areas: gentle daylight warmth + early morning yellow tint + sunset orange tint
-                    vec3 sunTint = vec3(1.0) + vec3(u_SunWarmth * 0.45, u_SunWarmth * 0.25, 0.0) * u_DayFactor;
-                    vec3 morningTint = vec3(1.18, 1.13, 0.86);
-                    vec3 sunsetTint  = vec3(1.25, 0.92, 0.72);
-                    sunTint = mix(sunTint, sunTint * morningTint, clamp(u_MorningFactor, 0.0, 1.0));
-                    sunTint = mix(sunTint, sunTint * sunsetTint, clamp(u_SunsetFactor, 0.0, 1.0));
-                    vec3 lit = color * sunTint;
-
+                    // Dynamic biome + weather + time-of-day shading (shadow removes sunlit tint cleanly)
+                    vec3 shaded = color * u_DynamicShadowTint * (1.0 - effStrength);
+                    vec3 lit = color * u_DynamicLitTint;
                     color = mix(shaded, lit, litMask);
+
+                    // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
+                    if (u_EnableWetSheen == 1 && u_RainLevel > 0.05) {
+                        float sheen = centerMask.a * u_RainLevel * 0.16 * (1.0 - smoothstep(0.85, 0.99, centerMask.b));
+                        color = mix(color, u_DynamicHazeColor * 1.15, sheen);
+                    }
                 }
 
-                // Fancy Option 1: Subtle warm bloom glow on bright highlights
+                // Fancy: Volumetric screen-space sun shafts (God Rays)
+                if (u_EnableGodRays == 1 && u_SunVisible > 0.01 && u_RainLevel < 0.85) {
+                    vec2 delta = (vUv - u_SunScreenPos) * (1.0 / 6.0);
+                    vec2 rayUv = vUv;
+                    float shaft = 0.0;
+                    float decay = 1.0;
+                    for (int i = 0; i < 6; i++) {
+                        rayUv -= delta;
+                        if (rayUv.x < 0.0 || rayUv.x > 1.0 || rayUv.y < 0.0 || rayUv.y > 1.0) break;
+                        vec4 sm = texture(u_ShadowMask, rayUv);
+                        // Sky pixels (g < 0.5) emit strong sun shafts; sunlit air emits mild scatter
+                        float sampleEmit = (sm.g < 0.5) ? 1.0 : (sm.r * 0.12);
+                        shaft += sampleEmit * decay;
+                        decay *= 0.82;
+                    }
+                    float distToSun = length(vUv - u_SunScreenPos);
+                    float radial = exp(-distToSun * 2.4) * u_SunVisible * (1.0 - u_RainLevel);
+                    color += u_DynamicLitTint * (shaft * 0.045 * radial);
+                }
+
+                // Fancy: Warm bloom glow on bright sunlit highlights
                 if (u_EnableBloom == 1) {
                     vec3 bAcc = vec3(0.0);
                     vec2 bStep = u_ShadowTexelSize * 1.6;
@@ -378,14 +428,11 @@ public final class VoxelRayShaderProgram {
                     color += bAcc * 0.14;
                 }
 
-                // Fancy Option 2: Gentle atmospheric distance haze on far terrain
+                // Fancy: Dynamic atmospheric distance haze
                 if (u_EnableAtmoHaze == 1 && centerMask.g > 0.5) {
-                    float distFactor = smoothstep(0.92, 0.998, centerMask.b);
-                    vec3 dayHaze = vec3(0.74, 0.84, 0.96);
-                    vec3 warmHaze = mix(vec3(0.98, 0.88, 0.62), vec3(0.96, 0.62, 0.42), clamp(u_SunsetFactor, 0.0, 1.0));
-                    vec3 hazeColor = mix(dayHaze, warmHaze, clamp(u_MorningFactor + u_SunsetFactor, 0.0, 1.0));
-                    hazeColor = mix(vec3(0.08, 0.10, 0.18), hazeColor, u_DayFactor);
-                    color = mix(color, hazeColor, distFactor * 0.24);
+                    float distFactor = smoothstep(0.90, 0.998, centerMask.b);
+                    float hazeAmt = (0.24 + u_RainLevel * 0.22) * distFactor;
+                    color = mix(color, u_DynamicHazeColor, hazeAmt);
                 }
 
                 color *= u_Exposure;
@@ -401,7 +448,6 @@ public final class VoxelRayShaderProgram {
                 float satAmount = clamp(mix(1.0, u_Saturation, 0.6) + u_Vibrance * 0.45 * (1.0 - (maxC - minC)), 0.85, 1.35);
                 color = mix(vec3(luma), color, satAmount);
 
-                // Fancy Option 3: Subtle cinematic vignette
                 if (u_EnableVignette == 1) {
                     vec2 vc = vUv - vec2(0.5);
                     float vig = 1.0 - dot(vc, vc) * 0.55;
@@ -422,7 +468,6 @@ public final class VoxelRayShaderProgram {
     private int shadowTex = 0;
     private int sceneCopyFbo = 0;
     private int sceneCopyTex = 0;
-    private int playerSilhouetteTex = 0;
 
     private final int[] adaptFbo = new int[2];
     private final int[] adaptTex = new int[2];
@@ -458,9 +503,6 @@ public final class VoxelRayShaderProgram {
         }
         if (compositeProgram == 0) {
             compositeProgram = linkProgram(FULLSCREEN_VERT, COMPOSITE_GRADE_FRAG);
-        }
-        if (playerSilhouetteTex == 0) {
-            playerSilhouetteTex = loadPlayerSilhouetteTexture();
         }
 
         if (adaptFbo[0] == 0) {
@@ -530,85 +572,6 @@ public final class VoxelRayShaderProgram {
         }
     }
 
-    private static int loadPlayerSilhouetteTexture() {
-        int w = 30;
-        int h = 40;
-        ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
-        try {
-            boolean loadedFromPng = false;
-            try (InputStream is = VoxelRayShaderProgram.class.getResourceAsStream(
-                    "/assets/voxelray/textures/player_silhouette.png")) {
-                if (is != null) {
-                    try (NativeImage img = NativeImage.read(is)) {
-                        if (img.getWidth() == w && img.getHeight() == h) {
-                            for (int y = 0; y < h; y++) {
-                                for (int x = 0; x < w; x++) {
-                                    // NativeImage.getPixelRGBA returns ABGR packed int
-                                    int abgr = img.getPixelRGBA(x, y);
-                                    buf.put((byte) (abgr & 0xFF));
-                                    buf.put((byte) ((abgr >> 8) & 0xFF));
-                                    buf.put((byte) ((abgr >> 16) & 0xFF));
-                                    buf.put((byte) ((abgr >> 24) & 0xFF));
-                                }
-                            }
-                            loadedFromPng = true;
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                VoxelRayMod.LOGGER.warn("Falling back to procedural 30x40 player silhouette: {}", e.getMessage());
-            }
-
-            if (!loadedFromPng) {
-                buf.clear();
-                for (int y = 0; y < h; y++) {
-                    double sy = (y + 0.5) * (32.0 / h);
-                    for (int x = 0; x < w; x++) {
-                        double sx = (x + 0.5) * (16.0 / w);
-                        boolean solid = (sy < 8.0 && sx >= 4.0 && sx < 12.0)
-                                || (sy >= 8.0 && sy < 20.0 && (sx < 3.85 || (sx >= 4.0 && sx < 12.0) || sx >= 12.15))
-                                || (sy >= 20.0 && ((sx >= 4.0 && sx < 7.8) || (sx >= 8.2 && sx < 12.0)));
-                        byte val = solid ? (byte) 255 : (byte) 0;
-                        buf.put(val).put(val).put(val).put(val);
-                    }
-                }
-            }
-            buf.flip();
-
-            int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
-            int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
-            int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
-            int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
-            int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
-            int texId = GL11.glGenTextures();
-            try {
-                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
-                GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
-                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
-                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
-                GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
-
-                GL13.glActiveTexture(GL13.GL_TEXTURE0);
-                GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
-                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0,
-                        GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
-                GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-            } finally {
-                GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
-                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
-                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
-                GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
-                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevPbo);
-            }
-            return texId;
-        } finally {
-            MemoryUtil.memFree(buf);
-        }
-    }
-
     public int getEmptyVao() { return emptyVao; }
     public int getRayProgram() { return rayProgram; }
     public int getAdaptProgram() { return adaptProgram; }
@@ -617,7 +580,6 @@ public final class VoxelRayShaderProgram {
     public int getShadowTex() { return shadowTex; }
     public int getSceneCopyFbo() { return sceneCopyFbo; }
     public int getSceneCopyTex() { return sceneCopyTex; }
-    public int getPlayerSilhouetteTex() { return playerSilhouetteTex; }
     public int getShadowWidth() { return cachedShadowW; }
     public int getShadowHeight() { return cachedShadowH; }
 
@@ -674,7 +636,6 @@ public final class VoxelRayShaderProgram {
         if (shadowTex != 0) { GL11.glDeleteTextures(shadowTex); shadowTex = 0; }
         if (sceneCopyFbo != 0) { GL30.glDeleteFramebuffers(sceneCopyFbo); sceneCopyFbo = 0; }
         if (sceneCopyTex != 0) { GL11.glDeleteTextures(sceneCopyTex); sceneCopyTex = 0; }
-        if (playerSilhouetteTex != 0) { GL11.glDeleteTextures(playerSilhouetteTex); playerSilhouetteTex = 0; }
         for (int i = 0; i < 2; i++) {
             if (adaptFbo[i] != 0) { GL30.glDeleteFramebuffers(adaptFbo[i]); adaptFbo[i] = 0; }
             if (adaptTex[i] != 0) { GL11.glDeleteTextures(adaptTex[i]); adaptTex[i] = 0; }
