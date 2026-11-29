@@ -1,3 +1,5 @@
+use version 1.0.7
+
 # Lossless Shaders (NeoForge 1.21.1)
 
 Standalone native 1/9th-resolution, 64-tree ray-traced shadows, sub-voxel detail, and ACES color grading for NeoForge on Minecraft 1.21.1. Compatible with Sodium.
