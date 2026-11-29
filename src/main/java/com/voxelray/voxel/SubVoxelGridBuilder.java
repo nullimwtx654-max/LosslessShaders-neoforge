@@ -109,7 +109,8 @@ public final class SubVoxelGridBuilder {
             if (layers <= 2) return 0L;
         }
         if (state.is(BlockTags.LEAVES)) return 0xFFFFFFFFFFFFFFFFL;
-        if (state.canOcclude()) return 0xFFFFFFFFFFFFFFFFL;
+        // ONLY treat actual 1x1x1 full cubes as solid (stairs & slabs have canOcclude()==true in MC 1.21.1!)
+        if (state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) return 0xFFFFFFFFFFFFFFFFL;
 
         // Skip non-blocking grass/flowers/torches/carpets, rasterize actual visual model shape (fences, stairs, slabs, walls, doors)
         VoxelShape colShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
@@ -133,13 +134,13 @@ public final class SubVoxelGridBuilder {
             for (int my = minMy; my <= maxMy; my++) {
                 for (int mz = minMz; mz <= maxMz; mz++) {
                     for (int mx = minMx; mx <= maxMx; mx++) {
-                        // Require micro-voxel cell center to actually lie inside the box (or thin rail <= 0.25)
+                        // Strict cell-center containment (or single-cell thin rail) so fence posts & stair gaps stay crisp
                         double cx = (mx + 0.5) * 0.25;
                         double cy = (my + 0.5) * 0.25;
                         double cz = (mz + 0.5) * 0.25;
-                        boolean hitX = (cx >= box.minX && cx <= box.maxX) || (maxMx == minMx);
-                        boolean hitY = (cy >= box.minY && cy <= box.maxY) || (maxMy == minMy);
-                        boolean hitZ = (cz >= box.minZ && cz <= box.maxZ) || (maxMz == minMz);
+                        boolean hitX = (cx > box.minX + 0.005 && cx < box.maxX - 0.005) || (maxMx == minMx);
+                        boolean hitY = (cy > box.minY + 0.005 && cy < box.maxY - 0.005) || (maxMy == minMy);
+                        boolean hitZ = (cz > box.minZ + 0.005 && cz < box.maxZ - 0.005) || (maxMz == minMz);
                         if (hitX && hitY && hitZ) {
                             mask |= (1L << ((my << 4) | (mz << 2) | mx));
                         }

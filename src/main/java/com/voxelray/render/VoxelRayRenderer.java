@@ -430,12 +430,34 @@ public final class VoxelRayRenderer {
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
         GL11.glDepthMask(false);
 
-        // 1. Blit current scene color to offscreen FBO
-        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainTarget.frameBufferId);
-        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, SHADERS.getSceneCopyFbo());
-        GL30.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
-
         float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(true);
+
+
+        int copyProg = SHADERS.getCopyProgram();
+        int rayProg = SHADERS.getRayProgram();
+        int adaptProg = SHADERS.getAdaptProgram();
+        int compProgCheck = SHADERS.getCompositeProgram();
+        if (copyProg == 0 || rayProg == 0 || adaptProg == 0 || compProgCheck == 0) {
+            return;
+        }
+
+        // 1. Full-res Scene Color + Linear Distance copy into sceneCopyFbo (zero pixelated fog or edges!)
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getSceneCopyFbo());
+        GL11.glViewport(0, 0, width, height);
+        GL20.glUseProgram(copyProg);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, mainTarget.getColorTextureId());
+        GL20.glUniform1i(GL20.glGetUniformLocation(copyProg, "u_MainColor"), 0);
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, mainTarget.getDepthTextureId());
+        GL20.glUniform1i(GL20.glGetUniformLocation(copyProg, "u_MainDepth"), 1);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            FloatBuffer cBuf = stack.mallocFloat(16);
+            invProjView.get(cBuf);
+            GL20.glUniformMatrix4fv(GL20.glGetUniformLocation(copyProg, "u_InvProjView"), false, cBuf);
+        }
+        GL30.glBindVertexArray(SHADERS.getEmptyVao());
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         float sunAngle = level.getSunAngle(partialTick);
         float sunX = -Mth.sin(sunAngle);
         float sunY = Mth.cos(sunAngle);
@@ -486,12 +508,7 @@ public final class VoxelRayRenderer {
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getShadowFbo());
         GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
 
-        int rayProg = SHADERS.getRayProgram();
-        int adaptProg = SHADERS.getAdaptProgram();
-        int compProgCheck = SHADERS.getCompositeProgram();
-        if (rayProg == 0 || adaptProg == 0 || compProgCheck == 0) {
-            return;
-        }
+
         GL20.glUseProgram(rayProg);
 
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
@@ -673,6 +690,11 @@ public final class VoxelRayRenderer {
         float skyFogG = (mcFog != null && mcFog.length >= 3) ? mcFog[1] : curHazeG;
         float skyFogB = (mcFog != null && mcFog.length >= 3) ? mcFog[2] : curHazeB;
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_SkyFogColor"), skyFogR, skyFogG, skyFogB);
+        Vec3 skyZen = level.getSkyColor(camPos, partialTick);
+        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_SkyZenithColor"),
+                (float) skyZen.x, (float) skyZen.y, (float) skyZen.z);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_VoxelRadiusBlocks"),
+                (TREE_BUILDER.getGridDiameter() * 0.5f) * 16.0f);
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_SunScreenPos"), sunScreenX, sunScreenY);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunVisible"), sunVisible);
 
