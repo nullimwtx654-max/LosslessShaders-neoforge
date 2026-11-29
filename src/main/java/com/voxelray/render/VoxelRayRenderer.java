@@ -722,6 +722,8 @@ public final class VoxelRayRenderer {
             GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_EarlyRayStop"),
                     VoxelRayConfig.CLIENT.earlyRayStop.get() ? 1 : 0);
             GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_DynLightCount"), dynLightCount);
+            GL20.glUniform1f(GL20.glGetUniformLocation(dlProg, "u_DynAreaHalfBlocks"),
+                    (VoxelRayConfig.CLIENT.dynamicLightChunkRadius.get() * 0.5f) * 16.0f);
             if (dynLightCount > 0) {
                 GL20.glUniform4fv(GL20.glGetUniformLocation(dlProg, "u_DynLightPosRad"), DYN_LIGHT_SCANNER.getPosRadBuffer());
                 GL20.glUniform3fv(GL20.glGetUniformLocation(dlProg, "u_DynLightCol"), DYN_LIGHT_SCANNER.getColBuffer());
@@ -810,7 +812,7 @@ public final class VoxelRayRenderer {
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getDynLightTex());
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_DynLightTex"), 3);
-        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableDynamicLights"), (dynLightsOn && dynLightCount > 0) ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableDynamicLights"), dynLightsOn ? 1 : 0);
 
         GL13.glActiveTexture(GL13.GL_TEXTURE4);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getColoredSunTex());

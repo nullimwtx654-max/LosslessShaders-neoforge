@@ -433,6 +433,7 @@ public final class VoxelRayShaderProgram {
             uniform int u_EarlyRayStop;
 
             uniform int u_DynLightCount;
+            uniform float u_DynAreaHalfBlocks;
             uniform vec4 u_DynLightPosRad[24]; // xyz = pos, w = radius
             uniform vec3 u_DynLightCol[24];    // rgb = light color
 
@@ -495,41 +496,42 @@ public final class VoxelRayShaderProgram {
 
             void main() {
                 float depth = texture(u_SceneDepth, vUv).r;
-                if (depth >= 0.9999 || depth < 0.08 || u_DynLightCount <= 0) {
-                    outDynLight = vec4(0.0, 0.0, 0.0, 1.0);
+                if (depth >= 0.9999 || depth < 0.08) {
+                    outDynLight = vec4(0.0, 0.0, 0.0, 0.0);
                     return;
                 }
                 vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
                 vec4 worldRel = u_InvProjView * ndc;
                 if (abs(worldRel.w) < 1e-5) {
-                    outDynLight = vec4(0.0, 0.0, 0.0, 1.0);
+                    outDynLight = vec4(0.0, 0.0, 0.0, 0.0);
                     return;
                 }
                 worldRel.xyz /= worldRel.w;
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
+                float camDist = length(worldRel.xyz);
 
-                vec3 dpdx = dFdx(worldPos);
-                vec3 dpdy = dFdy(worldPos);
-                vec3 snapN = vec3(0.0, 1.0, 0.0);
-                vec3 rawN = cross(dpdx, dpdy);
-                float nLen = length(rawN);
-                if (nLen > 1e-5) {
-                    vec3 n = rawN / nLen;
-                    if (dot(n, -worldRel.xyz) < 0.0) n = -n;
-                    // Snap to dominant cardinal axis so Mali 2x2 quad dFdy jitter NEVER creates horizontal stripes!
-                    vec3 an = abs(n);
-                    if (an.y >= an.x && an.y >= an.z) {
-                        snapN = vec3(0.0, (n.y >= 0.0) ? 1.0 : -1.0, 0.0);
-                    } else if (an.x >= an.z) {
-                        snapN = vec3((n.x >= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
-                    } else {
-                        snapN = vec3(0.0, 0.0, (n.z >= 0.0) ? 1.0 : -1.0);
-                    }
+                // Smooth mask for whether this pixel is inside the configured N x N chunk dynamic light area
+                float areaDist = max(abs(worldRel.x), abs(worldRel.z));
+                float inArea = 1.0 - smoothstep(max(2.0, u_DynAreaHalfBlocks - 6.0), u_DynAreaHalfBlocks, areaDist);
+                if (inArea <= 0.005 || u_DynLightCount <= 0) {
+                    outDynLight = vec4(0.0, 0.0, 0.0, inArea);
+                    return;
                 }
 
-                float camDist = length(worldRel.xyz);
+                // Exact integer-face normal detection (zero dFdx/dFdy quad oscillation -> ZERO horizontal stripes!)
+                vec3 f = fract(worldPos);
+                vec3 distToInt = min(f, 1.0 - f);
+                vec3 snapN = vec3(0.0, 1.0, 0.0);
+                if (distToInt.y <= distToInt.x && distToInt.y <= distToInt.z) {
+                    snapN = vec3(0.0, (worldRel.y <= 0.0) ? 1.0 : -1.0, 0.0);
+                } else if (distToInt.x <= distToInt.z) {
+                    snapN = vec3((worldRel.x <= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
+                } else {
+                    snapN = vec3(0.0, 0.0, (worldRel.z <= 0.0) ? 1.0 : -1.0);
+                }
+
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
-                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.06));
+                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.08));
                 vec3 totalLight = vec3(0.0);
 
                 for (int li = 0; li < u_DynLightCount; li++) {
@@ -541,10 +543,11 @@ public final class VoxelRayShaderProgram {
 
                     vec3 lDir = toL / dist;
                     float ndl = dot(snapN, lDir);
+                    if (ndl < -0.05) continue;
 
-                    // Clean cardinal-offset ray start (never grazes floor/wall -> zero horizontal stripes!)
+                    // Offset cleanly off the integer block face toward the light (zero floor grazing!)
                     ivec3 lightCell = ivec3(floor(lPos));
-                    vec3 rPos = worldPos + snapN * 0.14 + lDir * 0.12;
+                    vec3 rPos = worldPos + snapN * 0.16 + lDir * 0.10;
                     ivec3 cell = ivec3(floor(rPos));
                     ivec3 stepDir = ivec3(greaterThanEqual(lDir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(lDir, vec3(stepDir) * 1e-5, lessThan(abs(lDir), vec3(1e-5)));
@@ -553,11 +556,11 @@ public final class VoxelRayShaderProgram {
                     vec3 tDelta = abs(invDir);
 
                     float vis = 1.0;
-                    int maxSt = min(32, int(ceil(dist * 1.6)) + 2);
+                    int maxSt = min(36, int(ceil(dist * 1.8)) + 2);
                     for (int s = 0; s < maxSt; s++) {
                         if (cell == lightCell) break;
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) break;
-                        if (s > 0 && cell != startCell && isVoxelOccupied(cell)) {
+                        if (cell != startCell && isVoxelOccupied(cell)) {
                             if (u_EarlyRayStop == 1) {
                                 vis = 0.0;
                                 break;
@@ -580,14 +583,14 @@ public final class VoxelRayShaderProgram {
 
                     if (vis > 0.01) {
                         float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
-                        float wrapFacing = 0.60 + 0.40 * max(ndl, 0.0);
-                        float bright = pow(atten, 1.45) * wrapFacing * vis;
+                        float facing = 0.55 + 0.45 * max(ndl, 0.0);
+                        float bright = pow(atten, 1.35) * facing * vis;
                         totalLight += u_DynLightCol[li] * bright;
                     }
                 }
 
-                // Pack up to 2.0x HDR stacked light cleanly into RGBA8
-                outDynLight = vec4(clamp(totalLight * 0.5, 0.0, 1.0), 1.0);
+                // Pack up to 2.0x HDR stacked light in RGB + smooth in-area mask in A
+                outDynLight = vec4(clamp(totalLight * 0.5, 0.0, 1.0), inArea);
             }
             """;
 
@@ -699,34 +702,28 @@ public final class VoxelRayShaderProgram {
                     dir = normalize(u_SunDir);
                 }
 
-                vec3 dpdx = dFdx(worldPos);
-                vec3 dpdy = dFdy(worldPos);
+                // Exact integer-face normal detection (zero dFdx/dFdy wobble -> rock-solid stained glass light!)
+                vec3 f = fract(worldPos);
+                vec3 distToInt = min(f, 1.0 - f);
                 vec3 snapN = vec3(0.0, 1.0, 0.0);
-                vec3 rawN = cross(dpdx, dpdy);
-                float nLen = length(rawN);
-                if (nLen > 1e-5) {
-                    vec3 n = rawN / nLen;
-                    if (dot(n, -worldRel.xyz) < 0.0) n = -n;
-                    vec3 an = abs(n);
-                    if (an.y >= an.x && an.y >= an.z) {
-                        snapN = vec3(0.0, (n.y >= 0.0) ? 1.0 : -1.0, 0.0);
-                    } else if (an.x >= an.z) {
-                        snapN = vec3((n.x >= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
-                    } else {
-                        snapN = vec3(0.0, 0.0, (n.z >= 0.0) ? 1.0 : -1.0);
-                    }
+                if (distToInt.y <= distToInt.x && distToInt.y <= distToInt.z) {
+                    snapN = vec3(0.0, (worldRel.y <= 0.0) ? 1.0 : -1.0, 0.0);
+                } else if (distToInt.x <= distToInt.z) {
+                    snapN = vec3((worldRel.x <= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
+                } else {
+                    snapN = vec3(0.0, 0.0, (worldRel.z <= 0.0) ? 1.0 : -1.0);
                 }
 
-                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.05));
-                // Do not tint a colored glass block itself (its own block texture already has its color!)
+                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.06));
+                // Do not tint a glass block itself (its own block texture already has its color!)
                 if (fetchColoredGlass(startCell).a > 0.25) {
                     outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
                     return;
                 }
 
                 float camDist = length(worldRel.xyz);
-                float bias = 0.08 + camDist * 0.002;
-                vec3 rPos = worldPos + snapN * bias + dir * bias;
+                float bias = 0.10 + camDist * 0.002;
+                vec3 rPos = worldPos + snapN * bias + dir * 0.06;
                 ivec3 cell = ivec3(floor(rPos));
                 ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                 vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
@@ -742,7 +739,7 @@ public final class VoxelRayShaderProgram {
                 for (int s = 0; s < 56; s++) {
                     if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
                         if (s > 0) break;
-                    } else if (s > 0 && cell != startCell) {
+                    } else if (cell != startCell) {
                         if (isVoxelOccupied(cell)) {
                             colorCount = 0.0;
                             break;
@@ -970,12 +967,20 @@ public final class VoxelRayShaderProgram {
                         color += (bAcc * (1.0 / 6.6)) * u_DynamicLitTint * (0.24 * litBloomGate);
                     }
 
-                    // [BETA] Stackable & color-mixing raytraced dynamic lights (dimmed when sunlight is in view!)
+                    // [BETA] Visually replace vanilla flat lighting inside the N x N dynamic light chunk radius
+                    // so raytraced torch/lantern shadows are clearly visible behind blocks & walls!
                     if (u_EnableDynamicLights == 1) {
-                        vec3 dynLight = texture(u_DynLightTex, vUv).rgb * 2.0;
-                        float sunInViewDim = mix(1.0, 0.16, u_DayFactor * adaptEnable);
-                        float pixelSunDim = mix(1.0, 0.42, litMask * u_DayFactor);
-                        color += (color * 0.85 + vec3(0.14)) * dynLight * (sunInViewDim * pixelSunDim);
+                        vec4 dlSample = texture(u_DynLightTex, vUv);
+                        vec3 dynLight = dlSample.rgb * 2.0;
+                        float inDynArea = dlSample.a;
+                        float sunInView = u_DayFactor * adaptEnable;
+                        float sunInViewDim = mix(1.0, 0.16, sunInView);
+                        float pixelSunDim = mix(1.0, 0.35, litMask * u_DayFactor);
+                        // Replace vanilla flat block-light inside the chunk radius when dark/night/cave
+                        float replaceAmt = inDynArea * (1.0 - sunInView * 0.88) * (1.0 - litMask * u_DayFactor * 0.88);
+                        vec3 baseScene = color;
+                        color = mix(color, color * 0.18, replaceAmt);
+                        color += (baseScene * 1.15 + vec3(0.08)) * dynLight * (sunInViewDim * pixelSunDim);
                     }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
