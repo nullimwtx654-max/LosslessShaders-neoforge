@@ -499,8 +499,10 @@ public final class VoxelRayShaderProgram {
                     if (dot(normal, -worldRel.xyz) < 0.0) normal = -normal;
                 }
 
+                float camDist = length(worldRel.xyz);
+                float lBias = 0.08 + camDist * 0.003;
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
-                ivec3 startCell = ivec3(floor(worldPos - normal * 0.04));
+                ivec3 startCell = ivec3(floor(worldPos - normal * (0.05 + camDist * 0.0015)));
                 vec3 totalLight = vec3(0.0);
 
                 for (int li = 0; li < u_DynLightCount; li++) {
@@ -512,11 +514,10 @@ public final class VoxelRayShaderProgram {
 
                     vec3 lDir = toL / dist;
                     float ndl = dot(normal, lDir);
-                    if (ndl < -0.15) continue;
 
-                    // Send a 64-tree voxel ray from this pixel toward the light source
+                    // Send a 64-tree voxel ray from this pixel toward the light source (distance-scaled bias = zero stripes!)
                     ivec3 lightCell = ivec3(floor(lPos));
-                    vec3 rPos = worldPos + normal * 0.06 + lDir * 0.06;
+                    vec3 rPos = worldPos + normal * lBias + lDir * lBias;
                     ivec3 cell = ivec3(floor(rPos));
                     ivec3 stepDir = ivec3(greaterThanEqual(lDir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(lDir, vec3(stepDir) * 1e-5, lessThan(abs(lDir), vec3(1e-5)));
@@ -529,7 +530,7 @@ public final class VoxelRayShaderProgram {
                     for (int s = 0; s < maxSt; s++) {
                         if (cell == lightCell) break;
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) break;
-                        if ((s > 0 || cell != startCell) && isVoxelOccupied(cell)) {
+                        if (s > 0 && cell != startCell && isVoxelOccupied(cell)) {
                             if (u_EarlyRayStop == 1) {
                                 vis = 0.0;
                                 break;
@@ -552,13 +553,175 @@ public final class VoxelRayShaderProgram {
 
                     if (vis > 0.01) {
                         float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
-                        float bright = atten * atten * (0.45 + 0.55 * max(ndl, 0.0)) * vis;
+                        float wrapFacing = 0.35 + 0.65 * clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
+                        float bright = atten * atten * wrapFacing * vis;
                         totalLight += u_DynLightCol[li] * bright;
                     }
                 }
 
                 // Pack up to 2.0x HDR stacked light cleanly into RGBA8
                 outDynLight = vec4(clamp(totalLight * 0.5, 0.0, 1.0), 1.0);
+            }
+            """;
+
+    // Colored sunlight pass: tints & slightly dims sunlight rays passing through colored transparent blocks within 4 chunks
+    private static final String COLORED_SUN_FRAG = """
+            #version 330 core
+            in vec2 vUv;
+            out vec4 outColoredSun;
+
+            uniform sampler2D u_SceneDepth;
+            uniform sampler2D u_VoxelTree;
+            uniform sampler2D u_ColoredGlassGrid;
+            uniform ivec3 u_ColoredMin;
+            uniform mat4 u_InvProjView;
+            uniform vec3 u_CameraPos;
+            uniform vec3 u_SunDir;
+            uniform int u_PerAreaSun;
+            uniform ivec3 u_GridMinBlock;
+            uniform int u_GridDiameter;
+            uniform int u_SectionHeight;
+
+            uint fetchU32(int idx32) {
+                vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
+                uvec4 b = uvec4(t * 255.0 + 0.5);
+                return b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
+            }
+
+            uvec2 fetchNode(int index) {
+                int base = index << 1;
+                return uvec2(fetchU32(base), fetchU32(base + 1));
+            }
+
+            bool testBit64(uvec2 mask, int bit) {
+                if (bit < 32) return ((mask.x >> uint(bit)) & 1u) != 0u;
+                return ((mask.y >> uint(bit - 32)) & 1u) != 0u;
+            }
+
+            int popcount32(uint v) {
+                v = v - ((v >> 1u) & 0x55555555u);
+                v = (v & 0x33333333u) + ((v >> 2u) & 0x33333333u);
+                return int((((v + (v >> 4u)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24u);
+            }
+
+            int popcountBelow(uvec2 mask, int bit) {
+                if (bit == 0) return 0;
+                if (bit < 32) {
+                    uint m = (1u << uint(bit)) - 1u;
+                    return popcount32(mask.x & m);
+                }
+                int low = popcount32(mask.x);
+                int hiBit = bit - 32;
+                uint m = (hiBit == 32) ? 0xFFFFFFFFu : ((1u << uint(hiBit)) - 1u);
+                return low + popcount32(mask.y & m);
+            }
+
+            bool isVoxelOccupied(ivec3 worldBlock) {
+                ivec3 rel = worldBlock - u_GridMinBlock;
+                ivec3 sec = rel >> 4;
+                if (sec.x < 0 || sec.x >= u_GridDiameter ||
+                    sec.z < 0 || sec.z >= u_GridDiameter ||
+                    sec.y < 0 || sec.y >= u_SectionHeight) {
+                    return false;
+                }
+                int dirIdx = (sec.y * u_GridDiameter + sec.z) * u_GridDiameter + sec.x;
+                uint leafBase = fetchNode(dirIdx).x;
+                if (leafBase == 0xFFFFFFFFu) return false;
+                ivec3 local = rel & 15;
+                ivec3 c = local >> 2;
+                int cBit = (c.y << 4) | (c.z << 2) | c.x;
+                uvec2 coarse = fetchNode(int(leafBase));
+                if (!testBit64(coarse, cBit)) return false;
+                int leafSlot = int(leafBase) + 1 + popcountBelow(coarse, cBit);
+                uvec2 leaf = fetchNode(leafSlot);
+                ivec3 l = local & 3;
+                int lBit = (l.y << 4) | (l.z << 2) | l.x;
+                return testBit64(leaf, lBit);
+            }
+
+            vec4 fetchColoredGlass(ivec3 worldBlock) {
+                ivec3 rel = worldBlock - u_ColoredMin;
+                if (rel.x < 0 || rel.x >= 64 || rel.y < 0 || rel.y >= 32 || rel.z < 0 || rel.z >= 64) {
+                    return vec4(0.0);
+                }
+                int idx = (rel.y * 64 + rel.z) * 64 + rel.x;
+                return texelFetch(u_ColoredGlassGrid, ivec2(idx & 2047, idx >> 11), 0);
+            }
+
+            void main() {
+                float depth = texture(u_SceneDepth, vUv).r;
+                if (depth >= 0.9999 || depth < 0.08) {
+                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
+                    return;
+                }
+                vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+                vec4 worldRel = u_InvProjView * ndc;
+                if (abs(worldRel.w) < 1e-5) {
+                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
+                    return;
+                }
+                worldRel.xyz /= worldRel.w;
+                vec3 worldPos = worldRel.xyz + u_CameraPos;
+
+                vec3 dir;
+                if (u_PerAreaSun == 1) {
+                    vec2 areaOriginXZ = floor(worldPos.xz / 512.0) * 512.0 + 256.0;
+                    vec3 areaSunPos = vec3(areaOriginXZ.x, 64.0, areaOriginXZ.y) + normalize(u_SunDir) * 600.0;
+                    dir = normalize(areaSunPos - worldPos);
+                } else {
+                    dir = normalize(u_SunDir);
+                }
+
+                float camDist = length(worldRel.xyz);
+                float bias = 0.06 + camDist * 0.002;
+                vec3 rPos = worldPos + dir * bias;
+                ivec3 startCell = ivec3(floor(worldPos - dir * 0.03));
+                ivec3 cell = ivec3(floor(rPos));
+                ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
+                vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
+                vec3 invDir = 1.0 / safeDir;
+                vec3 tMax = (vec3(cell + max(stepDir, ivec3(0))) - rPos) * invDir;
+                vec3 tDelta = abs(invDir);
+
+                ivec3 cMax = u_ColoredMin + ivec3(64, 32, 64);
+                vec3 sunTint = vec3(1.0);
+                float dim = 1.0;
+                bool hitColored = false;
+
+                for (int s = 0; s < 48; s++) {
+                    if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
+                        if (s > 0) break;
+                    } else if (s > 0 || cell != startCell) {
+                        if (isVoxelOccupied(cell)) {
+                            // Solid block blocks sunlight completely
+                            hitColored = false;
+                            break;
+                        }
+                        vec4 cg = fetchColoredGlass(cell);
+                        if (cg.a > 0.5) {
+                            // Tint sunlight to this colored transparent block and dim it slightly!
+                            sunTint *= mix(vec3(1.0), cg.rgb * 1.18, 0.80);
+                            dim *= 0.86;
+                            hitColored = true;
+                        }
+                    }
+                    if (tMax.x < tMax.y && tMax.x < tMax.z) {
+                        cell.x += stepDir.x;
+                        tMax.x += tDelta.x;
+                    } else if (tMax.y < tMax.z) {
+                        cell.y += stepDir.y;
+                        tMax.y += tDelta.y;
+                    } else {
+                        cell.z += stepDir.z;
+                        tMax.z += tDelta.z;
+                    }
+                }
+
+                if (hitColored) {
+                    outColoredSun = vec4(clamp(sunTint * dim, 0.0, 1.0), 1.0);
+                } else {
+                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
+                }
             }
             """;
 
@@ -605,6 +768,8 @@ public final class VoxelRayShaderProgram {
             uniform sampler2D u_AdaptTex;
             uniform sampler2D u_DynLightTex;
             uniform int u_EnableDynamicLights;
+            uniform sampler2D u_ColoredSunTex;
+            uniform int u_HasColoredSun;
             uniform vec2 u_ShadowTexelSize;
             uniform vec2 u_ScreenTexelSize;
 
@@ -719,6 +884,12 @@ public final class VoxelRayShaderProgram {
                     vec3 shaded = color * u_DynamicShadowTint * (1.0 - effStrength);
                     float sunBoost = mix(1.0, 1.08, u_DayFactor * (1.0 - u_RainLevel * 0.7));
                     vec3 lit = color * u_DynamicLitTint * sunBoost;
+                    if (u_HasColoredSun == 1 && u_DayFactor > 0.05) {
+                        vec4 cSun = texture(u_ColoredSunTex, vUv);
+                        if (cSun.a > 0.01) {
+                            lit = mix(lit, lit * cSun.rgb, cSun.a);
+                        }
+                    }
                     color = mix(shaded, lit, litMask);
 
                     // Soft 8-tap golden bloom specifically on LIT areas (sun-kissed highlights glow, shadows stay crisp!)
@@ -858,6 +1029,7 @@ public final class VoxelRayShaderProgram {
     private int quadVbo = 0;
     private int rayProgram = 0;
     private int dynLightProgram = 0;
+    private int coloredSunProgram = 0;
     private int adaptProgram = 0;
     private int compositeProgram = 0;
 
@@ -865,6 +1037,8 @@ public final class VoxelRayShaderProgram {
     private int shadowTex = 0;
     private int dynLightFbo = 0;
     private int dynLightTex = 0;
+    private int coloredSunFbo = 0;
+    private int coloredSunTex = 0;
     private int sceneCopyFbo = 0;
     private int sceneCopyTex = 0;
 
@@ -893,6 +1067,9 @@ public final class VoxelRayShaderProgram {
             GL20.glVertexAttribPointer(0, 2, GL11.GL_FLOAT, false, 0, 0L);
             GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
             GL30.glBindVertexArray(0);
+        }
+        if (coloredSunProgram == 0) {
+            coloredSunProgram = linkProgram(FULLSCREEN_VERT, COLORED_SUN_FRAG);
         }
         if (dynLightProgram == 0) {
             dynLightProgram = linkProgram(FULLSCREEN_VERT, DYN_LIGHT_FRAG);
@@ -1002,6 +1179,23 @@ public final class VoxelRayShaderProgram {
                     GL11.GL_TEXTURE_2D, dynLightTex, 0);
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
 
+            if (coloredSunFbo != 0) GL30.glDeleteFramebuffers(coloredSunFbo);
+            if (coloredSunTex != 0) GL11.glDeleteTextures(coloredSunTex);
+            coloredSunTex = GL11.glGenTextures();
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, coloredSunTex);
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, sw, sh, 0,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+
+            coloredSunFbo = GL30.glGenFramebuffers();
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, coloredSunFbo);
+            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                    GL11.GL_TEXTURE_2D, coloredSunTex, 0);
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+
             cachedShadowW = sw;
             cachedShadowH = sh;
             adaptInitialized = false;
@@ -1013,6 +1207,9 @@ public final class VoxelRayShaderProgram {
     public int getDynLightProgram() { return dynLightProgram; }
     public int getDynLightFbo() { return dynLightFbo; }
     public int getDynLightTex() { return dynLightTex; }
+    public int getColoredSunProgram() { return coloredSunProgram; }
+    public int getColoredSunFbo() { return coloredSunFbo; }
+    public int getColoredSunTex() { return coloredSunTex; }
     public int getAdaptProgram() { return adaptProgram; }
     public int getCompositeProgram() { return compositeProgram; }
     public int getLineProgram() { return lineProgram; }
@@ -1075,6 +1272,9 @@ public final class VoxelRayShaderProgram {
         if (dynLightProgram != 0) { GL20.glDeleteProgram(dynLightProgram); dynLightProgram = 0; }
         if (dynLightFbo != 0) { GL30.glDeleteFramebuffers(dynLightFbo); dynLightFbo = 0; }
         if (dynLightTex != 0) { GL11.glDeleteTextures(dynLightTex); dynLightTex = 0; }
+        if (coloredSunProgram != 0) { GL20.glDeleteProgram(coloredSunProgram); coloredSunProgram = 0; }
+        if (coloredSunFbo != 0) { GL30.glDeleteFramebuffers(coloredSunFbo); coloredSunFbo = 0; }
+        if (coloredSunTex != 0) { GL11.glDeleteTextures(coloredSunTex); coloredSunTex = 0; }
         if (adaptProgram != 0) { GL20.glDeleteProgram(adaptProgram); adaptProgram = 0; }
         if (compositeProgram != 0) { GL20.glDeleteProgram(compositeProgram); compositeProgram = 0; }
         if (lineProgram != 0) { GL20.glDeleteProgram(lineProgram); lineProgram = 0; }

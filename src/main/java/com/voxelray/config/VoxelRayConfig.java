@@ -122,6 +122,7 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.BooleanValue enableWetSheen;
         public final ModConfigSpec.BooleanValue enableSubtleDof;
         public final ModConfigSpec.BooleanValue enableVignette;
+        public final ModConfigSpec.BooleanValue enableColoredLight;
 
         // Dynamic atmosphere & color tuning
         public final ModConfigSpec.DoubleValue shadowStrength;
@@ -219,6 +220,9 @@ public final class VoxelRayConfig {
             enableVignette = builder
                     .comment("Subtle cinematic screen-edge vignette.")
                     .define("enableVignette", false);
+            enableColoredLight = builder
+                    .comment("Tint and slightly dim sunlight passing through colored transparent blocks (stained glass/panes, slime, honey) within 4 chunks; normal glass is ignored.")
+                    .define("enableColoredLight", false);
             builder.pop();
 
             builder.push("color_tuning");

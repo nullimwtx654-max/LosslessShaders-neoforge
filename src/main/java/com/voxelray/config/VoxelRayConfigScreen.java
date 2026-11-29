@@ -212,6 +212,12 @@ public final class VoxelRayConfigScreen extends Screen {
                     .create(rightX, y, colW, btnH,
                             Component.literal("Vignette"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enableVignette.set(val)));
+            y += step;
+
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableColoredLight.get())
+                    .create(leftX, y, colW * 2 + gap, btnH,
+                            Component.literal("Colored Light (Stained Glass 4ch)"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.enableColoredLight.set(val)));
         } else if (activeTab == 2) {
             y += 18;
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get())

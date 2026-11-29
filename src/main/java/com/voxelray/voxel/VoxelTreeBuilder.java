@@ -7,6 +7,7 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.BeaconBeamBlock;
 import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
@@ -172,7 +173,7 @@ public final class VoxelTreeBuilder {
         if (!state.getFluidState().isEmpty() && !state.canOcclude()) {
             return false;
         }
-        if (block instanceof TransparentBlock || block == Blocks.GLASS || block == Blocks.ICE
+        if (block instanceof TransparentBlock || block instanceof BeaconBeamBlock || block == Blocks.GLASS || block == Blocks.GLASS_PANE || block == Blocks.ICE
                 || state.is(BlockTags.WOOL_CARPETS)) {
             return false;
         }

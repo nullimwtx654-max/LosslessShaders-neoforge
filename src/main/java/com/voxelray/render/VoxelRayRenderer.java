@@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
+import com.voxelray.voxel.ColoredGlassGridBuilder;
 import com.voxelray.voxel.DynamicLightScanner;
 import com.voxelray.voxel.SubVoxelGridBuilder;
 import net.minecraft.world.item.BlockItem;
@@ -66,6 +67,7 @@ public final class VoxelRayRenderer {
     private static final VoxelTreeBuilder TREE_BUILDER = new VoxelTreeBuilder();
     private static final SubVoxelGridBuilder SUB_VOXEL_BUILDER = new SubVoxelGridBuilder();
     private static final DynamicLightScanner DYN_LIGHT_SCANNER = new DynamicLightScanner();
+    private static final ColoredGlassGridBuilder COLORED_GLASS_BUILDER = new ColoredGlassGridBuilder();
     private static final VoxelRayShaderProgram SHADERS = new VoxelRayShaderProgram();
 
     // Smoothly lerped dynamic atmosphere colors so biome/weather/time transitions never snap
@@ -115,6 +117,9 @@ public final class VoxelRayRenderer {
         if (VoxelRayConfig.CLIENT.enableDynamicLights.get()) {
             DYN_LIGHT_SCANNER.updateBlockLights(level, mc.player.chunkPosition().x, mc.player.chunkPosition().z, mc.player.position());
         }
+        if (VoxelRayConfig.CLIENT.enableColoredLight.get()) {
+            COLORED_GLASS_BUILDER.update(level, mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ());
+        }
     }
 
     @SubscribeEvent
@@ -123,6 +128,7 @@ public final class VoxelRayRenderer {
             TREE_BUILDER.invalidateBlock(event.getPos());
             SUB_VOXEL_BUILDER.markDirty();
             DYN_LIGHT_SCANNER.markDirty();
+            COLORED_GLASS_BUILDER.markDirty();
         }
     }
 
@@ -131,6 +137,7 @@ public final class VoxelRayRenderer {
         TREE_BUILDER.destroy();
         SUB_VOXEL_BUILDER.destroy();
         DYN_LIGHT_SCANNER.clear();
+        COLORED_GLASS_BUILDER.destroy();
         SHADERS.destroy();
         paletteInitialized = false;
         rayLockActive = false;
@@ -462,6 +469,8 @@ public final class VoxelRayRenderer {
         int voxelTexId = TREE_BUILDER.uploadIfDirty();
         boolean subVoxelsOn = VoxelRayConfig.CLIENT.enableSubBlockVoxels.get() && SUB_VOXEL_BUILDER.isReady();
         int subTexId = subVoxelsOn ? SUB_VOXEL_BUILDER.uploadIfDirty() : 0;
+        boolean coloredLightReady = VoxelRayConfig.CLIENT.enableColoredLight.get() && COLORED_GLASS_BUILDER.hasAnyColoredBlocks();
+        int coloredGlassTexId = coloredLightReady ? COLORED_GLASS_BUILDER.uploadIfDirty() : 0;
 
         int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
@@ -475,6 +484,8 @@ public final class VoxelRayRenderer {
         int prevTex2 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
         int prevTex3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE4);
+        int prevTex4 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         int[] prevViewport = new int[4];
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
         boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
@@ -709,6 +720,37 @@ public final class VoxelRayRenderer {
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         }
 
+        // 2b. Colored Light pass (stained glass / colored transparent blocks within 4 chunks tint & dim sunlight!)
+        boolean coloredSunRan = coloredLightReady && dayFactor > 0.01f && SHADERS.getColoredSunProgram() != 0;
+        if (coloredSunRan) {
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getColoredSunFbo());
+            GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
+            int csProg = SHADERS.getColoredSunProgram();
+            GL20.glUseProgram(csProg);
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_SceneDepth"), 0);
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_VoxelTree"), 1);
+            GL13.glActiveTexture(GL13.GL_TEXTURE2);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, coloredGlassTexId);
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_ColoredGlassGrid"), 2);
+            GL20.glUniform3i(GL20.glGetUniformLocation(csProg, "u_ColoredMin"),
+                    COLORED_GLASS_BUILDER.getMinX(), COLORED_GLASS_BUILDER.getMinY(), COLORED_GLASS_BUILDER.getMinZ());
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                FloatBuffer matBuf = stack.mallocFloat(16);
+                invProjView.get(matBuf);
+                GL20.glUniformMatrix4fv(GL20.glGetUniformLocation(csProg, "u_InvProjView"), false, matBuf);
+            }
+            GL20.glUniform3f(GL20.glGetUniformLocation(csProg, "u_CameraPos"),
+                    (float) camPos.x, (float) camPos.y, (float) camPos.z);
+            GL20.glUniform3f(GL20.glGetUniformLocation(csProg, "u_SunDir"), sunDirX, sunDirY, sunDirZ);
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_PerAreaSun"),
+                    VoxelRayConfig.CLIENT.perAreaSun.get() ? 1 : 0);
+            GL20.glUniform3i(GL20.glGetUniformLocation(csProg, "u_GridMinBlock"),
+                    TREE_BUILDER.getGridMinBlockX(), TREE_BUILDER.getGridMinBlockY(), TREE_BUILDER.getGridMinBlockZ());
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_GridDiameter"), TREE_BUILDER.getGridDiameter());
+            GL20.glUniform1i(GL20.glGetUniformLocation(csProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+        }
+
         // Unbind depth, voxel, and sub-voxel textures before adapt/composite passes
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
@@ -760,6 +802,11 @@ public final class VoxelRayRenderer {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getDynLightTex());
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_DynLightTex"), 3);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableDynamicLights"), (dynLightsOn && dynLightCount > 0) ? 1 : 0);
+
+        GL13.glActiveTexture(GL13.GL_TEXTURE4);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getColoredSunTex());
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_ColoredSunTex"), 4);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_HasColoredSun"), coloredSunRan ? 1 : 0);
 
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ShadowTexelSize"),
                 1.0f / SHADERS.getShadowWidth(), 1.0f / SHADERS.getShadowHeight());
@@ -820,6 +867,8 @@ public final class VoxelRayRenderer {
         }
 
         // Restore full GL & GlStateManager state cleanly (prevents conflicts with The Broken Script PostChain/EffectInstance shaders)
+        GL13.glActiveTexture(GL13.GL_TEXTURE4);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex4);
         GL13.glActiveTexture(GL13.GL_TEXTURE3);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex3);
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
