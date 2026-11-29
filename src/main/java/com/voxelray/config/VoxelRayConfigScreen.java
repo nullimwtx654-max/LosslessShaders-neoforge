@@ -1,6 +1,7 @@
 package com.voxelray.config;
 
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
@@ -146,6 +147,25 @@ public final class VoxelRayConfigScreen extends Screen {
                     .create(rightX, y, colW, btnH,
                             Component.literal("Dyn Tint"),
                             (btn, val) -> VoxelRayConfig.CLIENT.dynamicTintIntensity.set(val)));
+            y += step;
+
+            // Row 5 (Main): Full-width draggable Ambient Brightness slider (50% .. 180%)
+            double curBright = VoxelRayConfig.CLIENT.ambientBrightness.get();
+            double normBright = Math.max(0.0, Math.min(1.0, (curBright - 0.50) / 1.30));
+            addRenderableWidget(new AbstractSliderButton(leftX, y, colW * 2 + gap, btnH,
+                    Component.literal("Ambient Brightness: " + (int) Math.round(curBright * 100) + "%"), normBright) {
+                @Override
+                protected void updateMessage() {
+                    double val = 0.50 + this.value * 1.30;
+                    setMessage(Component.literal("Ambient Brightness: " + (int) Math.round(val * 100) + "%"));
+                }
+
+                @Override
+                protected void applyValue() {
+                    double val = Math.round((0.50 + this.value * 1.30) * 100.0) / 100.0;
+                    VoxelRayConfig.CLIENT.ambientBrightness.set(val);
+                }
+            });
         } else if (activeTab == 1) {
             // FANCY SHADERS TAB
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableGodRays.get())

@@ -561,9 +561,13 @@ public final class VoxelRayRenderer {
 
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ShadowTexelSize"),
                 1.0f / SHADERS.getShadowWidth(), 1.0f / SHADERS.getShadowHeight());
+        GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ScreenTexelSize"),
+                1.0f / width, 1.0f / height);
 
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_ShadowStrength"),
                 VoxelRayConfig.CLIENT.shadowStrength.get().floatValue());
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_AmbientBrightness"),
+                VoxelRayConfig.CLIENT.ambientBrightness.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_DayFactor"), dayFactor);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_RainLevel"), rainLevel);
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicLitTint"), curLitR, curLitG, curLitB);

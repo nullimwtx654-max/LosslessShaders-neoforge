@@ -118,6 +118,7 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.DoubleValue shadowStrength;
         public final ModConfigSpec.DoubleValue dynamicTintIntensity;
         public final ModConfigSpec.BooleanValue enableAcesTonemap;
+        public final ModConfigSpec.DoubleValue ambientBrightness;
         public final ModConfigSpec.DoubleValue exposure;
         public final ModConfigSpec.DoubleValue contrast;
         public final ModConfigSpec.DoubleValue saturation;
@@ -200,6 +201,9 @@ public final class VoxelRayConfig {
             enableAcesTonemap = builder
                     .comment("Apply ACES filmic tone mapping.")
                     .define("enableAcesTonemap", true);
+            ambientBrightness = builder
+                    .comment("Overall ambient brightness multiplier (0.50 = 50% darker, 1.00 = default, 1.80 = 180% brighter).")
+                    .defineInRange("ambientBrightness", 1.00, 0.50, 1.80);
             exposure = builder.defineInRange("exposure", 1.05, 0.5, 2.0);
             contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
             saturation = builder.defineInRange("saturation", 1.08, 0.5, 1.6);
