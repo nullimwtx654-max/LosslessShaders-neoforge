@@ -1,6 +1,7 @@
 package com.voxelray.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
@@ -18,6 +19,7 @@ import net.minecraft.tags.BiomeTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
@@ -242,7 +244,13 @@ public final class VoxelRayRenderer {
         float bShdR = 0.90f, bShdG = 0.93f, bShdB = 0.99f;
         float bHazeR = 0.72f, bHazeG = 0.84f, bHazeB = 0.97f;
 
-        if (level.dimension().equals(Level.NETHER)) {
+        String dimNs = level.dimension().location().getNamespace();
+        if ("thebrokenscript".equals(dimNs)) {
+            // Respect The Broken Script custom horror dimensions (keep eerie, dark, neutral atmosphere)
+            bLitR = 0.96f; bLitG = 0.96f; bLitB = 0.98f;
+            bShdR = 0.88f; bShdG = 0.88f; bShdB = 0.92f;
+            bHazeR = 0.04f; bHazeG = 0.04f; bHazeB = 0.06f;
+        } else if (level.dimension().equals(Level.NETHER)) {
             bLitR = 1.15f; bLitG = 0.86f; bLitB = 0.74f;
             bShdR = 0.92f; bShdG = 0.78f; bShdB = 0.76f;
             bHazeR = 0.42f; bHazeG = 0.14f; bHazeB = 0.10f;
@@ -340,7 +348,7 @@ public final class VoxelRayRenderer {
 
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL || !VoxelRayConfig.isActive()) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER || !VoxelRayConfig.isActive()) {
             return;
         }
 
@@ -364,6 +372,16 @@ public final class VoxelRayRenderer {
         int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+        int prevActiveTex = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        int prevTex0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        int prevTex1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        int prevTex2 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        int[] prevViewport = new int[4];
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
+        boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
         boolean depthWasEnabled = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
         boolean blendWasEnabled = GL11.glIsEnabled(GL11.GL_BLEND);
         boolean cullWasEnabled = GL11.glIsEnabled(GL11.GL_CULL_FACE);
@@ -405,10 +423,13 @@ public final class VoxelRayRenderer {
         Matrix4f projView = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
         Matrix4f invProjView = new Matrix4f(projView).invert();
 
-        // Project sun direction onto screen UV for volumetric God Rays
+        boolean isTbsDim = "thebrokenscript".equals(level.dimension().location().getNamespace());
+        boolean hasHorrorDarkness = mc.player != null && (mc.player.hasEffect(MobEffects.DARKNESS) || mc.player.hasEffect(MobEffects.BLINDNESS));
+
+        // Project sun direction onto screen UV for volumetric God Rays (suppressed in TBS horror dims/darkness)
         Vector4f sunClip = new Vector4f(sunDirX * 100.0f, sunDirY * 100.0f, sunDirZ * 100.0f, 1.0f).mul(projView);
         float sunScreenX = 0.5f, sunScreenY = 0.5f, sunVisible = 0.0f;
-        if (sunClip.w > 0.01f && dayFactor > 0.05f) {
+        if (!isTbsDim && !hasHorrorDarkness && sunClip.w > 0.01f && dayFactor > 0.05f) {
             sunScreenX = (sunClip.x / sunClip.w) * 0.5f + 0.5f;
             sunScreenY = (sunClip.y / sunClip.w) * 0.5f + 0.5f;
             if (sunScreenX >= -0.3f && sunScreenX <= 1.3f && sunScreenY >= -0.3f && sunScreenY <= 1.3f) {
@@ -486,8 +507,11 @@ public final class VoxelRayRenderer {
                 candidates.sort(Comparator.comparingDouble(e -> e.distanceToSqr(camPos)));
                 for (Entity e : candidates) {
                     if (modelPartCount >= VoxelRayShaderProgram.MAX_MODEL_PARTS) break;
-                    modelPartCount = appendPosedEntityModelParts(e, partialTick, acc,
-                            centers, halfs, rots, modelPartCount);
+                    try {
+                        modelPartCount = appendPosedEntityModelParts(e, partialTick, acc,
+                                centers, halfs, rots, modelPartCount);
+                    } catch (Exception ignored) {
+                    }
                 }
             }
             if (modelPartCount > 0) {
@@ -566,8 +590,11 @@ public final class VoxelRayRenderer {
 
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_ShadowStrength"),
                 VoxelRayConfig.CLIENT.shadowStrength.get().floatValue());
-        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_AmbientBrightness"),
-                VoxelRayConfig.CLIENT.ambientBrightness.get().floatValue());
+        float ambBright = VoxelRayConfig.CLIENT.ambientBrightness.get().floatValue();
+        if (hasHorrorDarkness || isTbsDim) {
+            ambBright = Math.min(ambBright, 1.0f);
+        }
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_AmbientBrightness"), ambBright);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_DayFactor"), dayFactor);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_RainLevel"), rainLevel);
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicLitTint"), curLitR, curLitG, curLitB);
@@ -606,16 +633,23 @@ public final class VoxelRayRenderer {
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // Restore GL state cleanly
+        // Restore full GL & GlStateManager state cleanly (prevents conflicts with The Broken Script PostChain/EffectInstance shaders)
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex2);
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex1);
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex0);
+        GL13.glActiveTexture(prevActiveTex);
         GL30.glBindVertexArray(prevVao);
         GL20.glUseProgram(prevProgram);
-        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, prevFbo);
-        GL11.glDepthMask(true);
-        if (depthWasEnabled) GL11.glEnable(GL11.GL_DEPTH_TEST);
-        if (blendWasEnabled) GL11.glEnable(GL11.GL_BLEND);
-        if (cullWasEnabled) GL11.glEnable(GL11.GL_CULL_FACE);
-        if (scissorWasEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
+        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, prevFbo);
+        GlStateManager._viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        GlStateManager._depthMask(prevDepthMask);
+        if (depthWasEnabled) GlStateManager._enableDepthTest(); else GlStateManager._disableDepthTest();
+        if (blendWasEnabled) GlStateManager._enableBlend(); else GlStateManager._disableBlend();
+        if (cullWasEnabled) GlStateManager._enableCull(); else GlStateManager._disableCull();
+        if (scissorWasEnabled) GlStateManager._enableScissorTest(); else GlStateManager._disableScissorTest();
     }
 
     @SubscribeEvent
