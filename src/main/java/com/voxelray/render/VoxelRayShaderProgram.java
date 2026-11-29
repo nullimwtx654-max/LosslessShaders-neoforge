@@ -224,9 +224,17 @@ public final class VoxelRayShaderProgram {
                     vec3 rawN = cross(dpdx, dpdy);
                     float nLen = length(rawN);
                     if (nLen > 1e-5) {
-                        normal = rawN / nLen;
-                        if (dot(normal, -worldRel.xyz) < 0.0) {
-                            normal = -normal;
+                        vec3 candN = rawN / nLen;
+                        if (dot(candN, -worldRel.xyz) < 0.0) {
+                            candN = -candN;
+                        }
+                        // Real solid Minecraft block faces are axis-aligned (maxAxis >= 0.95);
+                        // 45-degree cross-quad grass/ferns/flowers have maxAxis ~ 0.707 even close up!
+                        float maxAxis = max(abs(candN.x), max(abs(candN.y), abs(candN.z)));
+                        if (maxAxis < 0.88) {
+                            isThinFoliage = true;
+                        } else {
+                            normal = candN;
                         }
                     }
                 }
@@ -247,8 +255,10 @@ public final class VoxelRayShaderProgram {
                 if (!isThinFoliage && ndotl <= 0.04) {
                     shadowVal = 0.0;
                 } else {
-                    ivec3 startCell = ivec3(floor(worldPos - normal * 0.04));
-                    vec3 rayPos = worldPos + normal * 0.07 + dir * 0.07;
+                    // Distance-scaled bias prevents far 24-bit depth jitter from causing shadow-acne stripes!
+                    float distBias = 0.06 + camDist * 0.0025;
+                    ivec3 startCell = ivec3(floor(worldPos - normal * (0.04 + camDist * 0.001)));
+                    vec3 rayPos = worldPos + normal * distBias + dir * distBias;
                     ivec3 stepSign = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(dir, vec3(stepSign) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
                     vec3 invDir = 1.0 / safeDir;
@@ -640,9 +650,10 @@ public final class VoxelRayShaderProgram {
                     float skyElev = clamp((vUv.y - 0.38) * 1.55, 0.0, 0.72);
                     vec3 gradSkyFog = mix(u_SkyFogColor, u_SkyZenithColor, skyElev);
                     if (u_EnableDistanceFog == 1) {
-                        float fogStart = u_FogDistanceBlocks * 0.45;
-                        float fogEnd = u_FogDistanceBlocks;
-                        float fogAmt = pow(smoothstep(fogStart, fogEnd, worldDist), 1.35) * 0.88;
+                        float fogStart = u_FogDistanceBlocks * 0.62;
+                        float fogEnd = u_FogDistanceBlocks * 1.05;
+                        float t = smoothstep(fogStart, fogEnd, worldDist);
+                        float fogAmt = t * t * 0.92;
                         color = mix(color, gradSkyFog, fogAmt);
                     } else if (u_EnableAtmoHaze == 1) {
                         float hazeAmt = smoothstep(72.0, 155.0, worldDist) * (0.18 + u_RainLevel * 0.20);

@@ -125,25 +125,22 @@ public final class SubVoxelGridBuilder {
         long mask = 0L;
         for (AABB box : boxes) {
             // Exact micro-voxel cell overlap (0.25-block cells) so fence posts & stair steps leave true sunlit gaps!
-            int minMx = Math.max(0, Math.min(3, (int) Math.floor(box.minX * 4.0 + 0.001)));
-            int maxMx = Math.max(0, Math.min(3, (int) Math.floor((box.maxX - 0.001) * 4.0)));
-            int minMy = Math.max(0, Math.min(3, (int) Math.floor(box.minY * 4.0 + 0.001)));
-            int maxMy = Math.max(0, Math.min(3, (int) Math.floor((box.maxY - 0.001) * 4.0)));
-            int minMz = Math.max(0, Math.min(3, (int) Math.floor(box.minZ * 4.0 + 0.001)));
-            int maxMz = Math.max(0, Math.min(3, (int) Math.floor((box.maxZ - 0.001) * 4.0)));
+            int minMx = Math.max(0, Math.min(3, (int) Math.floor(box.minX * 4.0 + 0.0001)));
+            int maxMx = Math.max(0, Math.min(3, (int) Math.floor((box.maxX - 0.0001) * 4.0)));
+            int minMy = Math.max(0, Math.min(3, (int) Math.floor(box.minY * 4.0 + 0.0001)));
+            int maxMy = Math.max(0, Math.min(3, (int) Math.floor((box.maxY - 0.0001) * 4.0)));
+            int minMz = Math.max(0, Math.min(3, (int) Math.floor(box.minZ * 4.0 + 0.0001)));
+            int maxMz = Math.max(0, Math.min(3, (int) Math.floor((box.maxZ - 0.0001) * 4.0)));
             for (int my = minMy; my <= maxMy; my++) {
+                double ovY = Math.min(box.maxY, (my + 1) * 0.25) - Math.max(box.minY, my * 0.25);
+                if (ovY < 0.05 && maxMy != minMy) continue;
                 for (int mz = minMz; mz <= maxMz; mz++) {
+                    double ovZ = Math.min(box.maxZ, (mz + 1) * 0.25) - Math.max(box.minZ, mz * 0.25);
+                    if (ovZ < 0.05 && maxMz != minMz) continue;
                     for (int mx = minMx; mx <= maxMx; mx++) {
-                        // Strict cell-center containment (or single-cell thin rail) so fence posts & stair gaps stay crisp
-                        double cx = (mx + 0.5) * 0.25;
-                        double cy = (my + 0.5) * 0.25;
-                        double cz = (mz + 0.5) * 0.25;
-                        boolean hitX = (cx > box.minX + 0.005 && cx < box.maxX - 0.005) || (maxMx == minMx);
-                        boolean hitY = (cy > box.minY + 0.005 && cy < box.maxY - 0.005) || (maxMy == minMy);
-                        boolean hitZ = (cz > box.minZ + 0.005 && cz < box.maxZ - 0.005) || (maxMz == minMz);
-                        if (hitX && hitY && hitZ) {
-                            mask |= (1L << ((my << 4) | (mz << 2) | mx));
-                        }
+                        double ovX = Math.min(box.maxX, (mx + 1) * 0.25) - Math.max(box.minX, mx * 0.25);
+                        if (ovX < 0.05 && maxMx != minMx) continue;
+                        mask |= (1L << ((my << 4) | (mz << 2) | mx));
                     }
                 }
             }

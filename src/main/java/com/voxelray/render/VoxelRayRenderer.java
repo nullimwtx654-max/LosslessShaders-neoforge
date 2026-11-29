@@ -383,7 +383,7 @@ public final class VoxelRayRenderer {
 
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER || !VoxelRayConfig.isActive()) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_BLOCK_ENTITIES || !VoxelRayConfig.isActive()) {
             return;
         }
 
