@@ -72,8 +72,8 @@ public final class VoxelRayConfigScreen extends Screen {
         int leftX = centerX - colW - gap / 2;
         int rightX = centerX + gap / 2;
         int btnH = 20;
-        int step = 22;
-        int y = 48;
+        int step = 24;
+        int y = 50;
 
         if (activeTab == 0) {
             addRenderableWidget(CycleButton.<String>builder(val -> Component.literal(presetLabel(val)))

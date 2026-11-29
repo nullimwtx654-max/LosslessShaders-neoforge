@@ -112,7 +112,6 @@ public final class SubVoxelGridBuilder {
         // ONLY treat actual 1x1x1 full cubes as solid (stairs & slabs have canOcclude()==true in MC 1.21.1!)
         if (state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) return 0xFFFFFFFFFFFFFFFFL;
 
-        // Skip non-blocking grass/flowers/torches/carpets, rasterize actual visual model shape (fences, stairs, slabs, walls, doors)
         VoxelShape colShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         if (colShape.isEmpty()) {
             return 0L;
@@ -124,7 +123,6 @@ public final class SubVoxelGridBuilder {
         List<AABB> boxes = shape.toAabbs();
         long mask = 0L;
         for (AABB box : boxes) {
-            // Exact micro-voxel cell overlap (0.25-block cells) so fence posts & stair steps leave true sunlit gaps!
             int minMx = Math.max(0, Math.min(3, (int) Math.floor(box.minX * 4.0 + 0.0001)));
             int maxMx = Math.max(0, Math.min(3, (int) Math.floor((box.maxX - 0.0001) * 4.0)));
             int minMy = Math.max(0, Math.min(3, (int) Math.floor(box.minY * 4.0 + 0.0001)));
