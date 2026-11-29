@@ -1,4 +1,4 @@
-use version 1.0.7
+use version 1.0.7 or 1.0.12
 
 # Lossless Shaders (NeoForge 1.21.1)
 
