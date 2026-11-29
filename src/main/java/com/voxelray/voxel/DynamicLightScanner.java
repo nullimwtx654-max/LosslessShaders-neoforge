@@ -106,7 +106,7 @@ public final class DynamicLightScanner {
                                 if (emit <= 2) continue;
                                 float wx = baseX + lx + 0.5f;
                                 // Slightly elevate floor torches so light rays clear the floor cleanly
-                                float wyf = wy + 0.62f;
+                                float wyf = wy + 0.72f;
                                 float wz = baseZ + lz + 0.5f;
                                 double dx = wx - playerPos.x;
                                 double dy = wyf - playerPos.y;

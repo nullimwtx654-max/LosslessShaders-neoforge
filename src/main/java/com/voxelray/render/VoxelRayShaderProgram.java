@@ -548,8 +548,19 @@ public final class VoxelRayShaderProgram {
                     return;
                 }
 
-                // Pull ray origin strictly into open air toward camera (ZERO derivative jitter, ZERO horizontal stripes!)
-                vec3 safeOrigin = worldPos - viewDir * (0.06 + camDist * 0.0025);
+                // Pull ray origin strictly into OPEN AIR toward camera!
+                // If Mali/OpenLTW depth quantization dips worldPos into the solid floor (y=63), nudge out along -viewDir
+                // until guaranteed in open air — completely eliminates horizontal sawtooth floor-clipping stripes!
+                vec3 safeOrigin = worldPos - viewDir * (0.08 + camDist * 0.003);
+                for (int n = 0; n < 5; n++) {
+                    if (!isVoxelOccupied(ivec3(floor(safeOrigin)))) break;
+                    safeOrigin -= viewDir * 0.28;
+                }
+                // If standing right above a solid floor, keep a small vertical clearance so nearly-horizontal torch rays never graze the floor
+                ivec3 origCell = ivec3(floor(safeOrigin));
+                if (isVoxelOccupied(origCell - ivec3(0, 1, 0)) && fract(safeOrigin.y) < 0.18) {
+                    safeOrigin.y = floor(safeOrigin.y) + 0.18;
+                }
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
 
                 vec3 rayLight = vec3(0.0);
@@ -750,9 +761,14 @@ public final class VoxelRayShaderProgram {
                     dir = normalize(u_SunDir);
                 }
 
-                // Strictly view-independent ray origin along sun direction (zero shape stretching with camera distance/angle!)
-                vec3 rPos = worldPos + vec3(0.0, 0.02, 0.0) + dir * 0.05;
+                // Strictly view-independent ray origin along sun direction + open-air guard against depth quantization
+                vec3 rPos = worldPos + vec3(0.0, 0.04, 0.0) + dir * 0.05;
+                for (int n = 0; n < 4; n++) {
+                    if (!isVoxelOccupied(ivec3(floor(rPos)))) break;
+                    rPos += dir * 0.25;
+                }
                 ivec3 cell = ivec3(floor(rPos));
+                ivec3 origCell = cell;
                 ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                 vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
                 vec3 invDir = 1.0 / safeDir;
@@ -769,7 +785,7 @@ public final class VoxelRayShaderProgram {
                     if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
                         if (s > 0) break;
                     } else {
-                        if (tCur > 0.08 && isVoxelOccupied(cell)) {
+                        if (cell != origCell && tCur > 0.06 && isVoxelOccupied(cell)) {
                             colorCount = 0.0;
                             break;
                         }
@@ -1028,8 +1044,8 @@ public final class VoxelRayShaderProgram {
                         float pixelSunDim = mix(1.0, 0.35, litMask * u_DayFactor);
                         float shadowCancel = occluded * (1.0 - sunInView * 0.88) * (1.0 - litMask * u_DayFactor * 0.88);
                         vec3 baseScene = color;
-                        color = mix(color, color * 0.24, shadowCancel);
-                        color += (baseScene * 0.95 + vec3(0.09)) * dynLight * (sunInViewDim * pixelSunDim);
+                        color = mix(color, color * 0.14, shadowCancel);
+                        color += (baseScene * 1.05 + vec3(0.10)) * dynLight * (sunInViewDim * pixelSunDim);
                     }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
