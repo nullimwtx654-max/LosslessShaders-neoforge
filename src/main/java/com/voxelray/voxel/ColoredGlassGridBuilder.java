@@ -59,7 +59,7 @@ public final class ColoredGlassGridBuilder {
                 || Math.abs(targetMinY - minY) >= 3
                 || Math.abs(targetMinZ - minZ) >= 4;
 
-        if (!moved && !dirty && (++tickCounter % 12 != 0)) {
+        if (!moved && !dirty && (++tickCounter % 4 != 0)) {
             return;
         }
 

@@ -417,7 +417,9 @@ public final class VoxelRayShaderProgram {
             }
             """;
 
-    // [BETA / EXPERIMENTAL] Raytraced stackable & color-mixing dynamic lights (torches, lanterns, lava, held items, mobs)
+    // [BETA / EXPERIMENTAL] Clean from-scratch raytraced dynamic lighting:
+    // Uses camera-pulled safeOrigin (worldPos - viewDir * eps) -> ZERO dFdx/dFdy oscillation, ZERO horizontal stripes!
+    // Outputs RGB = raytraced stacked light, A = occluded shadow ratio (cancels vanilla light ONLY behind real occluders!).
     private static final String DYN_LIGHT_FRAG = """
             #version 330 core
             in vec2 vUv;
@@ -434,8 +436,8 @@ public final class VoxelRayShaderProgram {
 
             uniform int u_DynLightCount;
             uniform float u_DynAreaHalfBlocks;
-            uniform vec4 u_DynLightPosRad[24]; // xyz = pos, w = radius
-            uniform vec3 u_DynLightCol[24];    // rgb = light color
+            uniform vec4 u_DynLightPosRad[24];
+            uniform vec3 u_DynLightCol[24];
 
             uint fetchU32(int idx32) {
                 vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
@@ -496,7 +498,7 @@ public final class VoxelRayShaderProgram {
 
             void main() {
                 float depth = texture(u_SceneDepth, vUv).r;
-                if (depth >= 0.9999 || depth < 0.08) {
+                if (depth >= 0.9999 || depth < 0.08 || u_DynLightCount <= 0) {
                     outDynLight = vec4(0.0, 0.0, 0.0, 0.0);
                     return;
                 }
@@ -507,60 +509,53 @@ public final class VoxelRayShaderProgram {
                     return;
                 }
                 worldRel.xyz /= worldRel.w;
-                vec3 worldPos = worldRel.xyz + u_CameraPos;
                 float camDist = length(worldRel.xyz);
+                vec3 viewDir = worldRel.xyz / max(camDist, 1e-4);
+                vec3 worldPos = worldRel.xyz + u_CameraPos;
 
-                // Smooth mask for whether this pixel is inside the configured N x N chunk dynamic light area
                 float areaDist = max(abs(worldRel.x), abs(worldRel.z));
-                float inArea = 1.0 - smoothstep(max(2.0, u_DynAreaHalfBlocks - 6.0), u_DynAreaHalfBlocks, areaDist);
-                if (inArea <= 0.005 || u_DynLightCount <= 0) {
-                    outDynLight = vec4(0.0, 0.0, 0.0, inArea);
+                float inArea = 1.0 - smoothstep(max(2.0, u_DynAreaHalfBlocks - 5.0), u_DynAreaHalfBlocks, areaDist);
+                if (inArea <= 0.005) {
+                    outDynLight = vec4(0.0, 0.0, 0.0, 0.0);
                     return;
                 }
 
-                // Exact integer-face normal detection (zero dFdx/dFdy quad oscillation -> ZERO horizontal stripes!)
-                vec3 f = fract(worldPos);
-                vec3 distToInt = min(f, 1.0 - f);
-                vec3 snapN = vec3(0.0, 1.0, 0.0);
-                if (distToInt.y <= distToInt.x && distToInt.y <= distToInt.z) {
-                    snapN = vec3(0.0, (worldRel.y <= 0.0) ? 1.0 : -1.0, 0.0);
-                } else if (distToInt.x <= distToInt.z) {
-                    snapN = vec3((worldRel.x <= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
-                } else {
-                    snapN = vec3(0.0, 0.0, (worldRel.z <= 0.0) ? 1.0 : -1.0);
-                }
-
+                // Pull ray origin strictly into open air toward camera (ZERO derivative jitter, ZERO horizontal stripes!)
+                vec3 safeOrigin = worldPos - viewDir * (0.06 + camDist * 0.0025);
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
-                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.08));
-                vec3 totalLight = vec3(0.0);
+
+                vec3 rayLight = vec3(0.0);
+                float rawStrength = 0.0;
+                float visStrength = 0.0;
 
                 for (int li = 0; li < u_DynLightCount; li++) {
                     vec3 lPos = u_DynLightPosRad[li].xyz;
                     float lRad = u_DynLightPosRad[li].w;
-                    vec3 toL = lPos - worldPos;
+                    vec3 toL = lPos - safeOrigin;
                     float dist = length(toL);
-                    if (dist >= lRad || dist < 0.01) continue;
+                    if (dist >= lRad || dist < 0.05) continue;
+
+                    float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
+                    float falloff = atten * atten;
+                    rawStrength += falloff;
 
                     vec3 lDir = toL / dist;
-                    float ndl = dot(snapN, lDir);
-                    if (ndl < -0.05) continue;
-
-                    // Offset cleanly off the integer block face toward the light (zero floor grazing!)
                     ivec3 lightCell = ivec3(floor(lPos));
-                    vec3 rPos = worldPos + snapN * 0.16 + lDir * 0.10;
-                    ivec3 cell = ivec3(floor(rPos));
+                    ivec3 cell = ivec3(floor(safeOrigin));
                     ivec3 stepDir = ivec3(greaterThanEqual(lDir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(lDir, vec3(stepDir) * 1e-5, lessThan(abs(lDir), vec3(1e-5)));
                     vec3 invDir = 1.0 / safeDir;
-                    vec3 tMax = (vec3(cell + max(stepDir, ivec3(0))) - rPos) * invDir;
+                    vec3 tMax = (vec3(cell + max(stepDir, ivec3(0))) - safeOrigin) * invDir;
                     vec3 tDelta = abs(invDir);
 
                     float vis = 1.0;
+                    float tCur = 0.0;
+                    float maxT = dist - 0.18;
                     int maxSt = min(36, int(ceil(dist * 1.8)) + 2);
                     for (int s = 0; s < maxSt; s++) {
-                        if (cell == lightCell) break;
+                        if (cell == lightCell || tCur >= maxT) break;
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) break;
-                        if (cell != startCell && isVoxelOccupied(cell)) {
+                        if (tCur > 0.08 && isVoxelOccupied(cell)) {
                             if (u_EarlyRayStop == 1) {
                                 vis = 0.0;
                                 break;
@@ -570,27 +565,31 @@ public final class VoxelRayShaderProgram {
                             }
                         }
                         if (tMax.x < tMax.y && tMax.x < tMax.z) {
+                            tCur = tMax.x;
                             cell.x += stepDir.x;
                             tMax.x += tDelta.x;
                         } else if (tMax.y < tMax.z) {
+                            tCur = tMax.y;
                             cell.y += stepDir.y;
                             tMax.y += tDelta.y;
                         } else {
+                            tCur = tMax.z;
                             cell.z += stepDir.z;
                             tMax.z += tDelta.z;
                         }
                     }
 
+                    visStrength += falloff * vis;
                     if (vis > 0.01) {
-                        float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
-                        float facing = 0.55 + 0.45 * max(ndl, 0.0);
-                        float bright = pow(atten, 1.35) * facing * vis;
-                        totalLight += u_DynLightCol[li] * bright;
+                        rayLight += u_DynLightCol[li] * (falloff * vis);
                     }
                 }
 
-                // Pack up to 2.0x HDR stacked light in RGB + smooth in-area mask in A
-                outDynLight = vec4(clamp(totalLight * 0.5, 0.0, 1.0), inArea);
+                // Occluded ratio: 0.0 outside light radii or when unobstructed; 1.0 ONLY when blocked by a real wall/block!
+                float occluded = (rawStrength > 0.01)
+                    ? clamp((rawStrength - visStrength) / rawStrength, 0.0, 1.0) * smoothstep(0.02, 0.18, rawStrength)
+                    : 0.0;
+                outDynLight = vec4(clamp(rayLight * 0.55 * inArea, 0.0, 1.0), occluded * inArea);
             }
             """;
 
@@ -691,7 +690,15 @@ public final class VoxelRayShaderProgram {
                     return;
                 }
                 worldRel.xyz /= worldRel.w;
+                float camDist = length(worldRel.xyz);
+                vec3 viewDir = worldRel.xyz / max(camDist, 1e-4);
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
+
+                ivec3 surfaceBlock = ivec3(floor(worldPos + viewDir * 0.04));
+                if (fetchColoredGlass(surfaceBlock).a > 0.25) {
+                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
+                    return;
+                }
 
                 vec3 dir;
                 if (u_PerAreaSun == 1) {
@@ -702,28 +709,7 @@ public final class VoxelRayShaderProgram {
                     dir = normalize(u_SunDir);
                 }
 
-                // Exact integer-face normal detection (zero dFdx/dFdy wobble -> rock-solid stained glass light!)
-                vec3 f = fract(worldPos);
-                vec3 distToInt = min(f, 1.0 - f);
-                vec3 snapN = vec3(0.0, 1.0, 0.0);
-                if (distToInt.y <= distToInt.x && distToInt.y <= distToInt.z) {
-                    snapN = vec3(0.0, (worldRel.y <= 0.0) ? 1.0 : -1.0, 0.0);
-                } else if (distToInt.x <= distToInt.z) {
-                    snapN = vec3((worldRel.x <= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
-                } else {
-                    snapN = vec3(0.0, 0.0, (worldRel.z <= 0.0) ? 1.0 : -1.0);
-                }
-
-                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.06));
-                // Do not tint a glass block itself (its own block texture already has its color!)
-                if (fetchColoredGlass(startCell).a > 0.25) {
-                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
-                    return;
-                }
-
-                float camDist = length(worldRel.xyz);
-                float bias = 0.10 + camDist * 0.002;
-                vec3 rPos = worldPos + snapN * bias + dir * 0.06;
+                vec3 rPos = worldPos - viewDir * (0.06 + camDist * 0.0025);
                 ivec3 cell = ivec3(floor(rPos));
                 ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                 vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
@@ -735,19 +721,18 @@ public final class VoxelRayShaderProgram {
                 vec3 colorSum = vec3(0.0);
                 float colorCount = 0.0;
                 vec3 lastCol = vec3(-1.0);
+                float tCur = 0.0;
 
                 for (int s = 0; s < 56; s++) {
                     if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
                         if (s > 0) break;
-                    } else if (cell != startCell) {
-                        if (isVoxelOccupied(cell)) {
+                    } else {
+                        if (tCur > 0.08 && isVoxelOccupied(cell)) {
                             colorCount = 0.0;
                             break;
                         }
                         vec4 cg = fetchColoredGlass(cell);
-                        // Only colored transparent blocks (A > 0.75); normal clear glass (A ~ 0.5) is ignored!
                         if (cg.a > 0.75) {
-                            // Never stack identical colors — ONLY mix when a different color is hit!
                             if (colorCount < 0.5 || length(cg.rgb - lastCol) > 0.12) {
                                 colorSum += cg.rgb;
                                 colorCount += 1.0;
@@ -756,12 +741,15 @@ public final class VoxelRayShaderProgram {
                         }
                     }
                     if (tMax.x < tMax.y && tMax.x < tMax.z) {
+                        tCur = tMax.x;
                         cell.x += stepDir.x;
                         tMax.x += tDelta.x;
                     } else if (tMax.y < tMax.z) {
+                        tCur = tMax.y;
                         cell.y += stepDir.y;
                         tMax.y += tDelta.y;
                     } else {
+                        tCur = tMax.z;
                         cell.z += stepDir.z;
                         tMax.z += tDelta.z;
                     }
@@ -769,7 +757,6 @@ public final class VoxelRayShaderProgram {
 
                 if (colorCount > 0.5) {
                     vec3 avgCol = colorSum / colorCount;
-                    // Single slight dim (0.86) regardless of glass thickness — never stacks darker!
                     vec3 finalTint = mix(vec3(1.0), avgCol * 1.16, 0.78) * 0.86;
                     outColoredSun = vec4(clamp(finalTint, 0.0, 1.0), 1.0);
                 } else {
@@ -853,6 +840,8 @@ public final class VoxelRayShaderProgram {
             uniform float u_Contrast;
             uniform float u_Saturation;
             uniform float u_Vibrance;
+            uniform float u_SunlitBrightness;
+            uniform float u_ColorWarmth;
 
             vec3 acesFilmic(vec3 x) {
                 return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -935,7 +924,7 @@ public final class VoxelRayShaderProgram {
                     // Painterly Warm-Sun / Cool-Shadow art style:
                     // Luminous cool-tinted shadows + noticeably brighter, warmer sunlit areas
                     vec3 shaded = color * u_DynamicShadowTint * (1.0 - effStrength);
-                    float sunBoost = mix(1.0, 1.08, u_DayFactor * (1.0 - u_RainLevel * 0.7));
+                    float sunBoost = mix(1.0, u_SunlitBrightness, u_DayFactor * (1.0 - u_RainLevel * 0.7));
                     vec3 lit = color * u_DynamicLitTint * sunBoost;
                     if (u_HasColoredSun == 1 && u_DayFactor > 0.05) {
                         vec4 cSun = texture(u_ColoredSunTex, vUv);
@@ -967,20 +956,20 @@ public final class VoxelRayShaderProgram {
                         color += (bAcc * (1.0 / 6.6)) * u_DynamicLitTint * (0.24 * litBloomGate);
                     }
 
-                    // [BETA] Visually replace vanilla flat lighting inside the N x N dynamic light chunk radius
-                    // so raytraced torch/lantern shadows are clearly visible behind blocks & walls!
+                    // [BETA] Clean raytraced Dynamic Light:
+                    // Cancels vanilla flat light ONLY on pixels actually occluded behind walls/blocks (dlSample.a),
+                    // and adds crisp stackable colored light on unobstructed pixels (zero dark boxes, zero ghost light!).
                     if (u_EnableDynamicLights == 1) {
                         vec4 dlSample = texture(u_DynLightTex, vUv);
-                        vec3 dynLight = dlSample.rgb * 2.0;
-                        float inDynArea = dlSample.a;
+                        vec3 dynLight = dlSample.rgb * 1.82;
+                        float occluded = dlSample.a;
                         float sunInView = u_DayFactor * adaptEnable;
                         float sunInViewDim = mix(1.0, 0.16, sunInView);
                         float pixelSunDim = mix(1.0, 0.35, litMask * u_DayFactor);
-                        // Replace vanilla flat block-light inside the chunk radius when dark/night/cave
-                        float replaceAmt = inDynArea * (1.0 - sunInView * 0.88) * (1.0 - litMask * u_DayFactor * 0.88);
+                        float shadowCancel = occluded * (1.0 - sunInView * 0.88) * (1.0 - litMask * u_DayFactor * 0.88);
                         vec3 baseScene = color;
-                        color = mix(color, color * 0.18, replaceAmt);
-                        color += (baseScene * 1.15 + vec3(0.08)) * dynLight * (sunInViewDim * pixelSunDim);
+                        color = mix(color, color * 0.24, shadowCancel);
+                        color += (baseScene * 0.95 + vec3(0.09)) * dynLight * (sunInViewDim * pixelSunDim);
                     }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
@@ -1035,6 +1024,9 @@ public final class VoxelRayShaderProgram {
                 float splitLuma = dot(color, vec3(0.2126, 0.7152, 0.0722));
                 vec3 splitTint = mix(vec3(0.97, 0.99, 1.03), vec3(1.03, 1.01, 0.96), smoothstep(0.25, 0.75, splitLuma));
                 color *= splitTint;
+                // Feel Color Temperature shift (-0.40 cool/horror -> +0.40 warm/golden)
+                vec3 tempShift = vec3(1.0 + u_ColorWarmth * 0.35, 1.0 + u_ColorWarmth * 0.06, 1.0 - u_ColorWarmth * 0.38);
+                color *= clamp(tempShift, vec3(0.65), vec3(1.35));
 
                 float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
                 float maxC = max(color.r, max(color.g, color.b));

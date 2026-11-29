@@ -90,6 +90,108 @@ public final class VoxelRayConfig {
         return true;
     }
 
+    public static boolean applyFeelPreset(String name) {
+        String id = name.toLowerCase();
+        CLIENT.feelPreset.set(id);
+        switch (id) {
+            case "original" -> {
+                CLIENT.shadowStrength.set(0.44);
+                CLIENT.dynamicTintIntensity.set(1.0);
+                CLIENT.ambientBrightness.set(1.00);
+                CLIENT.sunlitBrightness.set(1.08);
+                CLIENT.exposure.set(1.05);
+                CLIENT.contrast.set(1.04);
+                CLIENT.saturation.set(1.08);
+                CLIENT.vibrance.set(0.16);
+                CLIENT.colorWarmth.set(0.00);
+                CLIENT.enableBloom.set(true);
+                CLIENT.enableVignette.set(false);
+                CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enableSubtleDof.set(false);
+            }
+            case "realistic" -> {
+                CLIENT.shadowStrength.set(0.48);
+                CLIENT.dynamicTintIntensity.set(0.55);
+                CLIENT.ambientBrightness.set(0.98);
+                CLIENT.sunlitBrightness.set(1.04);
+                CLIENT.exposure.set(1.02);
+                CLIENT.contrast.set(1.08);
+                CLIENT.saturation.set(0.96);
+                CLIENT.vibrance.set(0.08);
+                CLIENT.colorWarmth.set(-0.04);
+                CLIENT.enableBloom.set(false);
+                CLIENT.enableVignette.set(false);
+                CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enableSubtleDof.set(false);
+            }
+            case "horror" -> {
+                CLIENT.shadowStrength.set(0.68);
+                CLIENT.dynamicTintIntensity.set(0.85);
+                CLIENT.ambientBrightness.set(0.76);
+                CLIENT.sunlitBrightness.set(0.92);
+                CLIENT.exposure.set(0.90);
+                CLIENT.contrast.set(1.24);
+                CLIENT.saturation.set(0.62);
+                CLIENT.vibrance.set(0.00);
+                CLIENT.colorWarmth.set(-0.24);
+                CLIENT.enableBloom.set(false);
+                CLIENT.enableVignette.set(true);
+                CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enableSubtleDof.set(false);
+            }
+            case "vibrant" -> {
+                CLIENT.shadowStrength.set(0.40);
+                CLIENT.dynamicTintIntensity.set(1.25);
+                CLIENT.ambientBrightness.set(1.05);
+                CLIENT.sunlitBrightness.set(1.15);
+                CLIENT.exposure.set(1.06);
+                CLIENT.contrast.set(1.10);
+                CLIENT.saturation.set(1.32);
+                CLIENT.vibrance.set(0.38);
+                CLIENT.colorWarmth.set(0.12);
+                CLIENT.enableBloom.set(true);
+                CLIENT.enableVignette.set(false);
+                CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enableSubtleDof.set(false);
+            }
+            case "cinematic" -> {
+                CLIENT.shadowStrength.set(0.56);
+                CLIENT.dynamicTintIntensity.set(1.10);
+                CLIENT.ambientBrightness.set(0.94);
+                CLIENT.sunlitBrightness.set(1.10);
+                CLIENT.exposure.set(1.02);
+                CLIENT.contrast.set(1.16);
+                CLIENT.saturation.set(1.04);
+                CLIENT.vibrance.set(0.16);
+                CLIENT.colorWarmth.set(0.06);
+                CLIENT.enableBloom.set(true);
+                CLIENT.enableVignette.set(true);
+                CLIENT.enableAcesTonemap.set(true);
+                CLIENT.enableSubtleDof.set(true);
+            }
+            case "dreamy" -> {
+                CLIENT.shadowStrength.set(0.30);
+                CLIENT.dynamicTintIntensity.set(1.15);
+                CLIENT.ambientBrightness.set(1.12);
+                CLIENT.sunlitBrightness.set(1.16);
+                CLIENT.exposure.set(1.08);
+                CLIENT.contrast.set(0.95);
+                CLIENT.saturation.set(1.18);
+                CLIENT.vibrance.set(0.28);
+                CLIENT.colorWarmth.set(0.18);
+                CLIENT.enableBloom.set(true);
+                CLIENT.enableVignette.set(false);
+                CLIENT.enableAcesTonemap.set(false);
+                CLIENT.enableSubtleDof.set(true);
+            }
+            default -> {
+                return false;
+            }
+        }
+        CLIENT_SPEC.save();
+        return true;
+    }
+
     public static final class Client {
         // Core raytracing
         public final ModConfigSpec.BooleanValue enabled;
@@ -133,6 +235,9 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.DoubleValue contrast;
         public final ModConfigSpec.DoubleValue saturation;
         public final ModConfigSpec.DoubleValue vibrance;
+        public final ModConfigSpec.ConfigValue<String> feelPreset;
+        public final ModConfigSpec.DoubleValue sunlitBrightness;
+        public final ModConfigSpec.DoubleValue colorWarmth;
 
         Client(ModConfigSpec.Builder builder) {
             builder.push("raytracing");
@@ -242,6 +347,15 @@ public final class VoxelRayConfig {
             contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
             saturation = builder.defineInRange("saturation", 1.08, 0.5, 1.6);
             vibrance = builder.defineInRange("vibrance", 0.16, 0.0, 0.8);
+            feelPreset = builder
+                    .comment("Visual Feel / Art-Style mood preset: original, realistic, horror, vibrant, cinematic, dreamy.")
+                    .define("feelPreset", "original");
+            sunlitBrightness = builder
+                    .comment("Brightness boost on sunlit areas (0.80 to 1.40, default 1.08).")
+                    .defineInRange("sunlitBrightness", 1.08, 0.80, 1.40);
+            colorWarmth = builder
+                    .comment("Color temperature shift (-0.40 cool/blue to +0.40 warm/golden).")
+                    .defineInRange("colorWarmth", 0.00, -0.40, 0.40);
             builder.pop();
         }
     }

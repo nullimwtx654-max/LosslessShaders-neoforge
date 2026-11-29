@@ -17,6 +17,7 @@ import java.util.List;
  */
 public final class VoxelRayConfigScreen extends Screen {
     private static final List<String> PRESETS = List.of("potato", "less_potato", "optimized", "least_potato");
+    private static final List<String> FEEL_PRESETS = List.of("original", "realistic", "horror", "vibrant", "cinematic", "dreamy");
     private final Screen parent;
     private String selectedPreset = "optimized";
     private int activeTab = 0;
@@ -48,17 +49,28 @@ public final class VoxelRayConfigScreen extends Screen {
         };
     }
 
+    private static String feelLabel(String id) {
+        return switch (id.toLowerCase()) {
+            case "realistic" -> "Realistic";
+            case "horror" -> "Horror";
+            case "vibrant" -> "Vibrant";
+            case "cinematic" -> "Cinematic";
+            case "dreamy" -> "Dreamy";
+            default -> "Original";
+        };
+    }
+
     @Override
     protected void init() {
         int centerX = this.width / 2;
-        int tabW = 74;
-        int tabGap = 4;
-        int totalTabW = tabW * 4 + tabGap * 3;
+        int tabW = 60;
+        int tabGap = 3;
+        int totalTabW = tabW * 5 + tabGap * 4;
         int startTabX = centerX - totalTabW / 2;
         int tabY = 24;
 
-        String[] labels = {"Main", "Fancy", "Exp!", "Debug"};
-        for (int i = 0; i < 4; i++) {
+        String[] labels = {"Main", "Fancy", "Feel", "Exp!", "Debug"};
+        for (int i = 0; i < 5; i++) {
             final int tabIdx = i;
             String lbl = (activeTab == i) ? ("[" + labels[i] + "]") : labels[i];
             addRenderableWidget(Button.builder(Component.literal(lbl), b -> {
@@ -219,6 +231,91 @@ public final class VoxelRayConfigScreen extends Screen {
                             Component.literal("Colored Light (Stained Glass 4ch)"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enableColoredLight.set(val)));
         } else if (activeTab == 2) {
+            // FEEL / ART-STYLE TAB
+            String curFeel = VoxelRayConfig.CLIENT.feelPreset.get();
+            if (!FEEL_PRESETS.contains(curFeel)) curFeel = "original";
+            addRenderableWidget(CycleButton.<String>builder(val -> Component.literal(feelLabel(val)))
+                    .withValues(FEEL_PRESETS)
+                    .withInitialValue(curFeel)
+                    .create(leftX, y, colW * 2 + gap, btnH,
+                            Component.literal("Feel Preset"),
+                            (btn, val) -> {
+                                VoxelRayConfig.applyFeelPreset(val);
+                                this.rebuildWidgets();
+                            }));
+            y += step;
+
+            List<Double> sunVals = List.of(0.85, 0.95, 1.00, 1.08, 1.15, 1.25, 1.35);
+            addRenderableWidget(CycleButton.<Double>builder(val -> Component.literal((int) Math.round(val * 100) + "%"))
+                    .withValues(sunVals)
+                    .withInitialValue(nearest(sunVals, VoxelRayConfig.CLIENT.sunlitBrightness.get()))
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("Sunlit Bright"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.sunlitBrightness.set(val)));
+
+            List<Double> warmVals = List.of(-0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30);
+            addRenderableWidget(CycleButton.<Double>builder(val -> {
+                        int pct = (int) Math.round(val * 100);
+                        return Component.literal(pct > 0 ? ("+" + pct + "% Warm") : (pct < 0 ? (pct + "% Cool") : "Neutral"));
+                    })
+                    .withValues(warmVals)
+                    .withInitialValue(nearest(warmVals, VoxelRayConfig.CLIENT.colorWarmth.get()))
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("Temp"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.colorWarmth.set(val)));
+            y += step;
+
+            List<Double> satVals = List.of(0.55, 0.70, 0.85, 1.00, 1.08, 1.25, 1.40);
+            addRenderableWidget(CycleButton.<Double>builder(val -> Component.literal((int) Math.round(val * 100) + "%"))
+                    .withValues(satVals)
+                    .withInitialValue(nearest(satVals, VoxelRayConfig.CLIENT.saturation.get()))
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("Saturation"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.saturation.set(val)));
+
+            List<Double> conVals = List.of(0.85, 0.95, 1.00, 1.04, 1.14, 1.24, 1.35);
+            addRenderableWidget(CycleButton.<Double>builder(val -> Component.literal((int) Math.round(val * 100) + "%"))
+                    .withValues(conVals)
+                    .withInitialValue(nearest(conVals, VoxelRayConfig.CLIENT.contrast.get()))
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("Contrast"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.contrast.set(val)));
+            y += step;
+
+            List<Double> shdVals = List.of(0.20, 0.30, 0.44, 0.55, 0.68, 0.75);
+            addRenderableWidget(CycleButton.<Double>builder(val -> Component.literal((int) Math.round(val * 100) + "%"))
+                    .withValues(shdVals)
+                    .withInitialValue(nearest(shdVals, VoxelRayConfig.CLIENT.shadowStrength.get()))
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("Shadow Str"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.shadowStrength.set(val)));
+
+            List<Double> tintVals = List.of(0.0, 0.5, 0.85, 1.0, 1.25, 1.5);
+            addRenderableWidget(CycleButton.<Double>builder(val -> Component.literal((int) Math.round(val * 100) + "%"))
+                    .withValues(tintVals)
+                    .withInitialValue(nearest(tintVals, VoxelRayConfig.CLIENT.dynamicTintIntensity.get()))
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("Tint Str"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.dynamicTintIntensity.set(val)));
+            y += step;
+
+            double curBright = VoxelRayConfig.CLIENT.ambientBrightness.get();
+            double normBright = Math.max(0.0, Math.min(1.0, (curBright - 0.50) / 1.30));
+            addRenderableWidget(new AbstractSliderButton(leftX, y, colW * 2 + gap, btnH,
+                    Component.literal("Ambient Brightness: " + (int) Math.round(curBright * 100) + "%"), normBright) {
+                @Override
+                protected void updateMessage() {
+                    double val = 0.50 + this.value * 1.30;
+                    setMessage(Component.literal("Ambient Brightness: " + (int) Math.round(val * 100) + "%"));
+                }
+
+                @Override
+                protected void applyValue() {
+                    double val = Math.round((0.50 + this.value * 1.30) * 100.0) / 100.0;
+                    VoxelRayConfig.CLIENT.ambientBrightness.set(val);
+                }
+            });
+        } else if (activeTab == 3) {
             y += 18;
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get())
                     .create(leftX, y, colW, btnH,
@@ -316,11 +413,11 @@ public final class VoxelRayConfigScreen extends Screen {
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         super.render(graphics, mouseX, mouseY, partialTick);
         graphics.drawCenteredString(this.font, this.title, this.width / 2, 8, 0xFFFFFF);
-        if (activeTab == 2) {
+        if (activeTab == 3) {
             graphics.drawCenteredString(this.font,
-                    "UNRECOMMENDED: High CPU/GPU power! Weird-block & 3D entity rays may drop FPS.",
+                    "UNRECOMMENDED: High CPU/GPU power! Beta Dynamic Light, Micro-Voxels & 3D entity rays.",
                     this.width / 2, 48, 0xFFAA44);
-        } else if (activeTab == 3) {
+        } else if (activeTab == 4) {
             graphics.drawCenteredString(this.font,
                     "Tip: Use /debug ray lock in-game to lock a 2nd camera & walk around to view live rays!",
                     this.width / 2, 48, 0x55FFFF);

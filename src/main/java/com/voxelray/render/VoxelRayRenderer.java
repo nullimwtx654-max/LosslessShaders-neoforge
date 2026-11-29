@@ -127,7 +127,6 @@ public final class VoxelRayRenderer {
         if (event.getLevel().isClientSide()) {
             TREE_BUILDER.invalidateBlock(event.getPos());
             SUB_VOXEL_BUILDER.markDirty();
-            DYN_LIGHT_SCANNER.markDirty();
             COLORED_GLASS_BUILDER.markDirty();
         }
     }
@@ -868,6 +867,10 @@ public final class VoxelRayRenderer {
                 VoxelRayConfig.CLIENT.saturation.get().floatValue());
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Vibrance"),
                 VoxelRayConfig.CLIENT.vibrance.get().floatValue());
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunlitBrightness"),
+                VoxelRayConfig.CLIENT.sunlitBrightness.get().floatValue());
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_ColorWarmth"),
+                VoxelRayConfig.CLIENT.colorWarmth.get().floatValue());
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
