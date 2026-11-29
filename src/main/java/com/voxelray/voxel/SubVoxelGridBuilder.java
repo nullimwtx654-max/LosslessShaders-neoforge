@@ -109,16 +109,20 @@ public final class SubVoxelGridBuilder {
             if (layers <= 2) return 0L;
         }
         if (state.is(BlockTags.LEAVES)) return 0xFFFFFFFFFFFFFFFFL;
-        // ONLY treat actual 1x1x1 full cubes as solid (stairs & slabs have canOcclude()==true in MC 1.21.1!)
-        if (state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) return 0xFFFFFFFFFFFFFFFFL;
-
-        VoxelShape colShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-        if (colShape.isEmpty()) {
-            return 0L;
-        }
-        VoxelShape shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-        if (shape.isEmpty()) {
-            shape = colShape;
+        VoxelShape shape;
+        try {
+            // ONLY treat actual 1x1x1 full cubes as solid (stairs & slabs have canOcclude()==true in MC 1.21.1!)
+            if (state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) return 0xFFFFFFFFFFFFFFFFL;
+            VoxelShape colShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            if (colShape.isEmpty()) {
+                return 0L;
+            }
+            shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            if (shape.isEmpty()) {
+                shape = colShape;
+            }
+        } catch (Exception ignored) {
+            return state.canOcclude() ? 0xFFFFFFFFFFFFFFFFL : 0L;
         }
         List<AABB> boxes = shape.toAabbs();
         long mask = 0L;

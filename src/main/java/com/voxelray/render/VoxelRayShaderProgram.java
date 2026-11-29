@@ -43,6 +43,8 @@ public final class VoxelRayShaderProgram {
             uniform int u_GridDiameter;
             uniform int u_SectionHeight;
             uniform int u_MaxSteps;
+            uniform int u_EnableDistanceFog;
+            uniform float u_FogDistanceBlocks;
 
             // Experimental: Sun-targeted 3D posed model parts (oriented boxes: center, halfExtents, yawCos/yawSin/pitchSin/pitchCos)
             uniform int u_ModelPartCount;
@@ -179,12 +181,26 @@ public final class VoxelRayShaderProgram {
 
                 vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
                 vec4 worldRel = u_InvProjView * ndc;
+                if (abs(worldRel.w) < 1e-5) {
+                    outShadow = vec4(1.0, 0.0, clamp(depth, 0.0, 1.0), 0.0);
+                    return;
+                }
                 worldRel.xyz /= worldRel.w;
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
 
                 vec3 dpdx = dFdx(worldPos);
                 vec3 dpdy = dFdy(worldPos);
                 float camDist = length(worldRel.xyz);
+
+                // Ignore anything deep inside the fog (zero shadow work + zero far flickering!)
+                float fogFade = 1.0;
+                if (u_EnableDistanceFog == 1) {
+                    if (camDist >= u_FogDistanceBlocks * 0.96) {
+                        outShadow = vec4(1.0, 0.0, clamp(depth, 0.0, 1.0), 0.0);
+                        return;
+                    }
+                    fogFade = 1.0 - smoothstep(u_FogDistanceBlocks * 0.62, u_FogDistanceBlocks * 0.96, camDist);
+                }
                 // Detect thin non-block foliage (tall grass, ferns, vines, flowers) where depth jumps sharply
                 // across downscaled 2x2/3x3/4x4 blocks: ignore their noisy cross-quad normals so they don't
                 // cause false self-shadowing or blurry halos in jungles/forests.
@@ -224,8 +240,9 @@ public final class VoxelRayShaderProgram {
                 if (!isThinFoliage && ndotl <= 0.04) {
                     shadowVal = 0.0;
                 } else {
-                    ivec3 startCell = ivec3(floor(worldPos - normal * 0.04));
-                    vec3 rayPos = worldPos + normal * 0.07 + dir * 0.07;
+                    float distBias = 0.06 + camDist * 0.002;
+                    ivec3 startCell = ivec3(floor(worldPos - normal * (0.04 + camDist * 0.001)));
+                    vec3 rayPos = worldPos + normal * distBias + dir * distBias;
                     ivec3 stepSign = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(dir, vec3(stepSign) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
                     vec3 invDir = 1.0 / safeDir;
@@ -360,7 +377,8 @@ public final class VoxelRayShaderProgram {
 
                 // r = shadow, g = surfaceType (1.0 = solid, 0.6 = thin foliage, 0.0 = sky/hand), b = depth,
                 // a = upwardNormal (normal mode) OR debugViz (when debug voxel/raylock active)
-                float surfMask = isThinFoliage ? 0.6 : 1.0;
+                shadowVal = mix(1.0, shadowVal, fogFade);
+                float surfMask = (isThinFoliage ? 0.6 : 1.0) * step(0.02, fogFade);
                 float upMask = (u_DebugVoxelView == 1 || u_RayLockActive == 1) ? debugViz : (isThinFoliage ? 0.0 : clamp(normal.y, 0.0, 1.0));
                 outShadow = vec4(shadowVal, surfMask, clamp(depth, 0.0, 1.0), upMask);
             }
@@ -516,10 +534,34 @@ public final class VoxelRayShaderProgram {
                         litMask = min(litMask, 1.0 - ao);
                     }
 
-                    // Dynamic biome + weather + time-of-day shading (shadow removes sunlit tint cleanly)
+                    // Painterly Warm-Sun / Cool-Shadow art style:
+                    // Luminous cool-tinted shadows + noticeably brighter, warmer sunlit areas
                     vec3 shaded = color * u_DynamicShadowTint * (1.0 - effStrength);
-                    vec3 lit = color * u_DynamicLitTint;
+                    float sunBoost = mix(1.0, 1.08, u_DayFactor * (1.0 - u_RainLevel * 0.7));
+                    vec3 lit = color * u_DynamicLitTint * sunBoost;
                     color = mix(shaded, lit, litMask);
+
+                    // Soft 8-tap golden bloom specifically on LIT areas (sun-kissed highlights glow, shadows stay crisp!)
+                    if (u_EnableBloom == 1 && u_DayFactor > 0.05) {
+                        vec3 bAcc = vec3(0.0);
+                        vec2 b1 = u_ScreenTexelSize * 2.0;
+                        vec2 b2 = u_ScreenTexelSize * 3.5;
+                        vec2 bOffs[8] = vec2[8](
+                            vec2( b1.x,  b1.y), vec2(-b1.x,  b1.y), vec2( b1.x, -b1.y), vec2(-b1.x, -b1.y),
+                            vec2( b2.x,  0.0 ), vec2(-b2.x,  0.0 ), vec2( 0.0 ,  b2.y), vec2( 0.0 , -b2.y)
+                        );
+                        for (int bi = 0; bi < 8; bi++) {
+                            vec2 buv = clamp(vUv + bOffs[bi], vec2(0.001), vec2(0.999));
+                            vec4 bm = texture(u_ShadowMask, buv);
+                            float tapLit = (bm.g > 0.5) ? smoothstep(0.35, 0.85, bm.r) : 0.25;
+                            vec3 sc = texture(u_SceneColor, buv).rgb;
+                            float lum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+                            float hi = smoothstep(0.42, 0.92, lum);
+                            bAcc += sc * (hi * tapLit) * ((bi < 4) ? 1.0 : 0.65);
+                        }
+                        float litBloomGate = mix(0.25, 1.0, litMask) * u_DayFactor * (1.0 - u_RainLevel * 0.65);
+                        color += (bAcc * (1.0 / 6.6)) * u_DynamicLitTint * (0.24 * litBloomGate);
+                    }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
                     if (u_EnableWetSheen == 1 && u_RainLevel > 0.05) {
@@ -548,19 +590,12 @@ public final class VoxelRayShaderProgram {
                     color += u_DynamicLitTint * (shaft * 0.045 * radial);
                 }
 
-                // Fancy: Warm bloom glow on bright sunlit highlights (fixed full-res radius, never blurry on 3x3/4x4!)
-                if (u_EnableBloom == 1) {
-                    vec3 bAcc = vec3(0.0);
+                // Subtle specular sky-glare bloom on ultra-bright sky/sun/torch pixels
+                if (u_EnableBloom == 1 && centerMask.g <= 0.5) {
                     vec2 bStep = u_ScreenTexelSize * 2.0;
-                    vec3 s0 = texture(u_SceneColor, clamp(vUv + vec2( bStep.x,  bStep.y), vec2(0.001), vec2(0.999))).rgb;
-                    vec3 s1 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x,  bStep.y), vec2(0.001), vec2(0.999))).rgb;
-                    vec3 s2 = texture(u_SceneColor, clamp(vUv + vec2( bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
-                    vec3 s3 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
-                    bAcc += max(s0 - vec3(0.84), vec3(0.0));
-                    bAcc += max(s1 - vec3(0.84), vec3(0.0));
-                    bAcc += max(s2 - vec3(0.84), vec3(0.0));
-                    bAcc += max(s3 - vec3(0.84), vec3(0.0));
-                    color += bAcc * 0.10;
+                    vec3 bAcc = max(texture(u_SceneColor, clamp(vUv + bStep, vec2(0.001), vec2(0.999))).rgb - vec3(0.86), vec3(0.0))
+                              + max(texture(u_SceneColor, clamp(vUv - bStep, vec2(0.001), vec2(0.999))).rgb - vec3(0.86), vec3(0.0));
+                    color += bAcc * 0.12;
                 }
 
                 // Subtle far-only atmospheric haze (never washes out near/mid terrain!)
@@ -574,8 +609,12 @@ public final class VoxelRayShaderProgram {
                 color = mix(color, max((color - 0.5) * u_Contrast + 0.5, vec3(0.0)), 0.65);
 
                 if (u_EnableAces == 1) {
-                    color = mix(color, acesFilmic(color * 1.08), 0.38);
+                    color = mix(color, acesFilmic(color * 1.08), 0.34);
                 }
+                // Subtle painterly split-tone: crisp warm golden highlights & cool luminous shadows
+                float splitLuma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+                vec3 splitTint = mix(vec3(0.97, 0.99, 1.03), vec3(1.03, 1.01, 0.96), smoothstep(0.25, 0.75, splitLuma));
+                color *= splitTint;
 
                 float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
                 float maxC = max(color.r, max(color.g, color.b));
@@ -754,6 +793,7 @@ public final class VoxelRayShaderProgram {
 
             cachedShadowW = sw;
             cachedShadowH = sh;
+            adaptInitialized = false;
         }
     }
 

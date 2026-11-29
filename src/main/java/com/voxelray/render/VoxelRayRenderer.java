@@ -276,9 +276,9 @@ public final class VoxelRayRenderer {
     private static void updateDynamicAtmosphere(ClientLevel level, BlockPos pos, float sunY, float rainLevel, float thunderLevel) {
         float tintStrength = VoxelRayConfig.CLIENT.dynamicTintIntensity.get().floatValue();
 
-        // 1. Base biome palette
-        float bLitR = 1.02f, bLitG = 1.01f, bLitB = 0.98f;
-        float bShdR = 0.90f, bShdG = 0.93f, bShdB = 0.99f;
+        // 1. Painterly Warm-Sun / Cool-Shadow art style base biome palette
+        float bLitR = 1.11f, bLitG = 1.07f, bLitB = 0.97f;
+        float bShdR = 0.84f, bShdG = 0.91f, bShdB = 1.06f;
         float bHazeR = 0.72f, bHazeG = 0.84f, bHazeB = 0.97f;
 
         String dimNs = level.dimension().location().getNamespace();
@@ -299,19 +299,19 @@ public final class VoxelRayRenderer {
             Holder<Biome> bh = level.getBiome(pos);
             float temp = bh.value().getBaseTemperature();
             if (temp <= 0.15f || bh.is(BiomeTags.IS_TAIGA)) {
-                // Snowy / Cold / Glacial: crisp pale-blue daylight & arctic slate shadows
-                bLitR = 0.97f; bLitG = 1.01f; bLitB = 1.08f;
-                bShdR = 0.86f; bShdG = 0.93f; bShdB = 1.04f;
+                // Snowy / Cold / Glacial: crisp sunlit diamond-gold highlights & cool arctic cobalt shadows
+                bLitR = 1.06f; bLitG = 1.08f; bLitB = 1.12f;
+                bShdR = 0.80f; bShdG = 0.90f; bShdB = 1.08f;
                 bHazeR = 0.76f; bHazeG = 0.87f; bHazeB = 0.99f;
             } else if (temp >= 1.5f || bh.is(BiomeTags.IS_BADLANDS) || bh.is(BiomeTags.IS_SAVANNA)) {
-                // Hot / Desert / Badlands / Savanna: warm golden amber
-                bLitR = 1.10f; bLitG = 1.03f; bLitB = 0.91f;
-                bShdR = 0.95f; bShdG = 0.91f; bShdB = 0.92f;
+                // Hot / Desert / Badlands / Savanna: sun-drenched warm amber & cool violet-slate shadows
+                bLitR = 1.18f; bLitG = 1.09f; bLitB = 0.93f;
+                bShdR = 0.88f; bShdG = 0.87f; bShdB = 1.02f;
                 bHazeR = 0.92f; bHazeG = 0.84f; bHazeB = 0.70f;
             } else if (bh.is(BiomeTags.IS_JUNGLE) || bh.is(BiomeTags.IS_FOREST)) {
-                // Lush / Jungle / Forest: rich warm-emerald sunlit foliage
-                bLitR = 1.02f; bLitG = 1.05f; bLitB = 0.95f;
-                bShdR = 0.88f; bShdG = 0.94f; bShdB = 0.95f;
+                // Lush / Jungle / Forest: warm sunlit emerald-gold & cool teal-indigo shadows
+                bLitR = 1.10f; bLitG = 1.11f; bLitB = 0.95f;
+                bShdR = 0.82f; bShdG = 0.92f; bShdB = 1.03f;
                 bHazeR = 0.68f; bHazeG = 0.83f; bHazeB = 0.86f;
             }
         }
@@ -460,11 +460,18 @@ public final class VoxelRayRenderer {
         float sunY = Mth.cos(sunAngle);
         float sunZ = 0.18f;
         float dayFactor = Mth.clamp((sunY + 0.12f) * 3.0f, 0.0f, 1.0f);
+        if (level.dimension().equals(Level.NETHER) || level.dimension().equals(Level.END)) {
+            dayFactor = 0.0f;
+        }
         float rainLevel = level.getRainLevel(partialTick);
         float thunderLevel = level.getThunderLevel(partialTick);
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
+        boolean inFluid = camera.getFluidInCamera() != FogType.NONE;
+        if (inFluid) {
+            dayFactor = 0.0f;
+        }
         updateDynamicAtmosphere(level, camera.getBlockPosition(), sunY, rainLevel, thunderLevel);
 
         if (sunY < 0.0f) {
@@ -548,6 +555,10 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_GridDiameter"), TREE_BUILDER.getGridDiameter());
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_MaxSteps"), VoxelRayConfig.CLIENT.maxRaySteps.get());
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnableDistanceFog"),
+                VoxelRayConfig.CLIENT.enableDistanceFog.get() ? 1 : 0);
+        GL20.glUniform1f(GL20.glGetUniformLocation(rayProg, "u_FogDistanceBlocks"),
+                VoxelRayConfig.CLIENT.fogDistanceChunks.get() * 16.0f);
 
         // Experimental: Posed 3D model targeted rays (Player &/or nearby Entities)
         boolean playerRays = VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get();

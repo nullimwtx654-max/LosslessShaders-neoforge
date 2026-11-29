@@ -257,13 +257,17 @@ public final class VoxelTreeBuilder {
 
     public int uploadIfDirty() {
         if (glTextureId == 0) {
-            glTextureId = GL11.glGenTextures();
+            int prevAct = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
             GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            int prevT0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            glTextureId = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevT0);
+            GL13.glActiveTexture(prevAct);
         }
 
         if (!gpuDirty || sectionCoarse.length == 0) {
@@ -314,6 +318,8 @@ public final class VoxelTreeBuilder {
             int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
             int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
             int prevActiveTex = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            int prevTex0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             try {
                 GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
                 GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
@@ -321,7 +327,6 @@ public final class VoxelTreeBuilder {
                 GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
                 GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
 
-                GL13.glActiveTexture(GL13.GL_TEXTURE0);
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
                 if (texHeight > allocatedTexHeight) {
                     int allocH = Math.max(texHeight, 256);
@@ -332,6 +337,7 @@ public final class VoxelTreeBuilder {
                 GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0,
                         TEX_WIDTH, texHeight, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
             } finally {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex0);
                 GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
                 GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
                 GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
