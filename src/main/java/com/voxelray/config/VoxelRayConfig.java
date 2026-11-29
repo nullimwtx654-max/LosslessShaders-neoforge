@@ -113,6 +113,8 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.BooleanValue enableGodRays;
         public final ModConfigSpec.BooleanValue enableContactAo;
         public final ModConfigSpec.BooleanValue enableBloom;
+        public final ModConfigSpec.BooleanValue enableDistanceFog;
+        public final ModConfigSpec.IntValue fogDistanceChunks;
         public final ModConfigSpec.BooleanValue enableAtmoHaze;
         public final ModConfigSpec.BooleanValue enableWetSheen;
         public final ModConfigSpec.BooleanValue enableSubtleDof;
@@ -187,8 +189,14 @@ public final class VoxelRayConfig {
             enableBloom = builder
                     .comment("Subtle warm bloom glow on bright sunlit highlights.")
                     .define("enableBloom", true);
+            enableDistanceFog = builder
+                    .comment("Smooth distance fog to hide far LOD/shadow flickering (ON by default at 7 chunks).")
+                    .define("enableDistanceFog", true);
+            fogDistanceChunks = builder
+                    .comment("Distance in chunks where distance fog reaches full blend (default 7 chunks).")
+                    .defineInRange("fogDistanceChunks", 7, 3, 16);
             enableAtmoHaze = builder
-                    .comment("Dynamic biome/weather/time atmospheric distance haze.")
+                    .comment("Subtle far-horizon atmospheric tinting.")
                     .define("enableAtmoHaze", true);
             enableWetSheen = builder
                     .comment("Glossy sky-reflection sheen on ground surfaces during rain.")
@@ -215,9 +223,9 @@ public final class VoxelRayConfig {
                     .comment("Overall ambient brightness multiplier (0.50 = 50% darker, 1.00 = default, 1.80 = 180% brighter).")
                     .defineInRange("ambientBrightness", 1.00, 0.50, 1.80);
             exposure = builder.defineInRange("exposure", 1.05, 0.5, 2.0);
-            contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
-            saturation = builder.defineInRange("saturation", 1.08, 0.5, 1.6);
-            vibrance = builder.defineInRange("vibrance", 0.16, 0.0, 0.8);
+            contrast = builder.defineInRange("contrast", 1.09, 0.7, 1.5);
+            saturation = builder.defineInRange("saturation", 1.16, 0.5, 1.6);
+            vibrance = builder.defineInRange("vibrance", 0.28, 0.0, 0.8);
             builder.pop();
         }
     }

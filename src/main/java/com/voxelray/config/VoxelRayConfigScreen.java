@@ -72,8 +72,8 @@ public final class VoxelRayConfigScreen extends Screen {
         int leftX = centerX - colW - gap / 2;
         int rightX = centerX + gap / 2;
         int btnH = 20;
-        int step = 24;
-        int y = 50;
+        int step = 22;
+        int y = 48;
 
         if (activeTab == 0) {
             addRenderableWidget(CycleButton.<String>builder(val -> Component.literal(presetLabel(val)))
@@ -141,6 +141,20 @@ public final class VoxelRayConfigScreen extends Screen {
                     .create(rightX, y, colW, btnH,
                             Component.literal("Dyn Tint"),
                             (btn, val) -> VoxelRayConfig.CLIENT.dynamicTintIntensity.set(val)));
+            y += step;
+
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableDistanceFog.get())
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("Dist Fog"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.enableDistanceFog.set(val)));
+
+            List<Integer> fogVals = List.of(3, 4, 5, 6, 7, 8, 10, 12, 16);
+            addRenderableWidget(CycleButton.<Integer>builder(val -> Component.literal(val + " ch"))
+                    .withValues(fogVals)
+                    .withInitialValue(nearest(fogVals, VoxelRayConfig.CLIENT.fogDistanceChunks.get()))
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("Fog Dist"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.fogDistanceChunks.set(val)));
             y += step;
 
             double curBright = VoxelRayConfig.CLIENT.ambientBrightness.get();

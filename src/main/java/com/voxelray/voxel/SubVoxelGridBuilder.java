@@ -111,26 +111,38 @@ public final class SubVoxelGridBuilder {
         if (state.is(BlockTags.LEAVES)) return 0xFFFFFFFFFFFFFFFFL;
         if (state.canOcclude()) return 0xFFFFFFFFFFFFFFFFL;
 
-        // Rasterize actual collision shape (falling back to visual outline shape for non-colliding solid parts)
-        VoxelShape shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-        if (shape.isEmpty()) {
+        // Skip non-blocking grass/flowers/torches/carpets, rasterize actual visual model shape (fences, stairs, slabs, walls, doors)
+        VoxelShape colShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        if (colShape.isEmpty()) {
             return 0L;
+        }
+        VoxelShape shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        if (shape.isEmpty()) {
+            shape = colShape;
         }
         List<AABB> boxes = shape.toAabbs();
         long mask = 0L;
-        final double eps = 0.03;
         for (AABB box : boxes) {
-            for (int my = 0; my < 4; my++) {
-                double cy = (my + 0.5) * 0.25;
-                if (cy < box.minY - eps || cy > box.maxY + eps) continue;
-                for (int mz = 0; mz < 4; mz++) {
-                    double cz = (mz + 0.5) * 0.25;
-                    if (cz < box.minZ - eps || cz > box.maxZ + eps) continue;
-                    for (int mx = 0; mx < 4; mx++) {
+            // Exact micro-voxel cell overlap (0.25-block cells) so fence posts & stair steps leave true sunlit gaps!
+            int minMx = Math.max(0, Math.min(3, (int) Math.floor(box.minX * 4.0 + 0.001)));
+            int maxMx = Math.max(0, Math.min(3, (int) Math.floor((box.maxX - 0.001) * 4.0)));
+            int minMy = Math.max(0, Math.min(3, (int) Math.floor(box.minY * 4.0 + 0.001)));
+            int maxMy = Math.max(0, Math.min(3, (int) Math.floor((box.maxY - 0.001) * 4.0)));
+            int minMz = Math.max(0, Math.min(3, (int) Math.floor(box.minZ * 4.0 + 0.001)));
+            int maxMz = Math.max(0, Math.min(3, (int) Math.floor((box.maxZ - 0.001) * 4.0)));
+            for (int my = minMy; my <= maxMy; my++) {
+                for (int mz = minMz; mz <= maxMz; mz++) {
+                    for (int mx = minMx; mx <= maxMx; mx++) {
+                        // Require micro-voxel cell center to actually lie inside the box (or thin rail <= 0.25)
                         double cx = (mx + 0.5) * 0.25;
-                        if (cx < box.minX - eps || cx > box.maxX + eps) continue;
-                        int bit = (my << 4) | (mz << 2) | mx;
-                        mask |= (1L << bit);
+                        double cy = (my + 0.5) * 0.25;
+                        double cz = (mz + 0.5) * 0.25;
+                        boolean hitX = (cx >= box.minX && cx <= box.maxX) || (maxMx == minMx);
+                        boolean hitY = (cy >= box.minY && cy <= box.maxY) || (maxMy == minMy);
+                        boolean hitZ = (cz >= box.minZ && cz <= box.maxZ) || (maxMz == minMz);
+                        if (hitX && hitY && hitZ) {
+                            mask |= (1L << ((my << 4) | (mz << 2) | mx));
+                        }
                     }
                 }
             }

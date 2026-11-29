@@ -237,7 +237,7 @@ public final class VoxelRayShaderProgram {
                         ivec3 mMin = u_SubGridMin * 4;
                         ivec3 mMax = (u_SubGridMin + ivec3(32, 20, 32)) * 4;
 
-                        for (int mi = 0; mi < 36; mi++) {
+                        for (int mi = 0; mi < 64; mi++) {
                             if (any(lessThan(mCell, mMin)) || any(greaterThanEqual(mCell, mMax))) {
                                 break;
                             }
@@ -275,7 +275,10 @@ public final class VoxelRayShaderProgram {
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
                             break;
                         }
-                        if ((i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
+                        bool inMicroWin = (u_EnableSubBlockVoxels == 1)
+                            && all(greaterThanEqual(cell, u_SubGridMin))
+                            && all(lessThan(cell, u_SubGridMin + ivec3(32, 20, 32)));
+                        if (!inMicroWin && (i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
                             shadowVal = 0.0;
                             break;
                         }
@@ -351,8 +354,9 @@ public final class VoxelRayShaderProgram {
                 // r = shadow, g = surfaceType (1.0 = solid, 0.6 = thin foliage, 0.0 = sky/hand), b = depth,
                 // a = upwardNormal (normal mode) OR debugViz (when debug voxel/raylock active)
                 float surfMask = isThinFoliage ? 0.6 : 1.0;
+                float linDist = clamp(camDist / 192.0, 0.0, 1.0);
                 float upMask = (u_DebugVoxelView == 1 || u_RayLockActive == 1) ? debugViz : (isThinFoliage ? 0.0 : clamp(normal.y, 0.0, 1.0));
-                outShadow = vec4(shadowVal, surfMask, clamp(depth, 0.0, 1.0), upMask);
+                outShadow = vec4(shadowVal, surfMask, linDist, upMask);
             }
             """;
 
@@ -416,6 +420,8 @@ public final class VoxelRayShaderProgram {
             uniform int u_EnableGodRays;
             uniform int u_EnableContactAo;
             uniform int u_EnableBloom;
+            uniform int u_EnableDistanceFog;
+            uniform float u_FogDistanceBlocks;
             uniform int u_EnableAtmoHaze;
             uniform int u_EnableWetSheen;
             uniform int u_EnableSubtleDof;
@@ -437,9 +443,12 @@ public final class VoxelRayShaderProgram {
                 vec4 centerMask = texture(u_ShadowMask, vUv);
                 vec3 color = scene.rgb;
 
-                // Optional subtle distant horizon DOF softening (uses full-res screen texel size, never scales blurry!)
-                if (u_EnableSubtleDof == 1 && centerMask.g > 0.85 && centerMask.b > 0.96) {
-                    float dofAmt = smoothstep(0.96, 0.996, centerMask.b) * 0.40;
+                // Linear distance in blocks (stored in centerMask.b as camDist / 192.0 -> zero 8-bit banding!)
+                float worldDist = centerMask.b * 192.0;
+
+                // Optional subtle distant horizon DOF softening (only beyond 64 blocks)
+                if (u_EnableSubtleDof == 1 && centerMask.g > 0.85 && worldDist > 64.0) {
+                    float dofAmt = smoothstep(64.0, 140.0, worldDist) * 0.35;
                     vec2 dStep = u_ScreenTexelSize * 1.5;
                     vec3 blurCol = (
                         texture(u_SceneColor, clamp(vUv + vec2( dStep.x,  dStep.y), vec2(0.001), vec2(0.999))).rgb +
@@ -452,9 +461,12 @@ public final class VoxelRayShaderProgram {
 
                 if (centerMask.g > 0.5) {
                     float adaptEnable = texture(u_AdaptTex, vec2(0.5)).r;
-                    // Overcast rain softens direct sun shadows naturally
                     float weatherShadowMult = 1.0 - u_RainLevel * 0.60;
-                    float effStrength = clamp(u_ShadowStrength * adaptEnable * weatherShadowMult, 0.0, 0.85);
+                    // Smoothly fade distant shadows past 80% of fog distance to eliminate far subpixel flickering
+                    float distFade = (u_EnableDistanceFog == 1)
+                        ? (1.0 - smoothstep(u_FogDistanceBlocks * 0.65, u_FogDistanceBlocks * 0.98, worldDist))
+                        : (1.0 - smoothstep(96.0, 160.0, worldDist));
+                    float effStrength = clamp(u_ShadowStrength * adaptEnable * weatherShadowMult * distFade, 0.0, 0.85);
 
                     vec2 offsets[4] = vec2[4](
                         vec2(-0.5, -0.5), vec2(0.5, -0.5),
@@ -464,15 +476,16 @@ public final class VoxelRayShaderProgram {
                     float sumS = 0.0;
                     float minS = 1.0;
                     float maxS = 0.0;
-                    float depthDiffSum = 0.0;
+                    float aoSum = 0.0;
                     for (int i = 0; i < 4; i++) {
                         vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
                         vec4 m = texture(u_ShadowMask, suv);
-                        float dd = centerMask.b - m.b;
-                        if (dd > 0.0004 && dd < 0.015) {
-                            depthDiffSum += dd;
+                        float mDist = m.b * 192.0;
+                        float dd = worldDist - mDist; // positive when neighbor is closer (occluding corner)
+                        if (dd > 0.25 && dd < 2.5 && m.g > 0.85) {
+                            aoSum += (dd / 2.5);
                         }
-                        float w = m.g * exp(-abs(dd) * 180.0);
+                        float w = m.g * exp(-abs(dd) * 0.45);
                         sumS += m.r * w;
                         sumW += w;
                         minS = min(minS, m.r);
@@ -486,10 +499,11 @@ public final class VoxelRayShaderProgram {
                         float bSumW = 0.0;
                         for (int dy = -1; dy <= 1; dy++) {
                             for (int dx = -1; dx <= 1; dx++) {
-                                vec2 buv = clamp(vUv + vec2(float(dx), float(dy)) * u_ShadowTexelSize * 1.35, vec2(0.001), vec2(0.999));
+                                vec2 buv = clamp(vUv + vec2(float(dx), float(dy)) * u_ShadowTexelSize * 1.25, vec2(0.001), vec2(0.999));
                                 vec4 bm = texture(u_ShadowMask, buv);
+                                float bDist = bm.b * 192.0;
                                 float gw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-                                float dw = bm.g * exp(-abs(centerMask.b - bm.b) * 140.0) * gw;
+                                float dw = bm.g * exp(-abs(worldDist - bDist) * 0.45) * gw;
                                 bSumS += bm.r * dw;
                                 bSumW += dw;
                             }
@@ -499,10 +513,10 @@ public final class VoxelRayShaderProgram {
                         }
                     }
 
-                    // Non-stackable contact AO in solid block corners/crevices (ignores thin grass/ferns/vines!)
+                    // Non-stackable contact AO in solid block corners/crevices (linear-distance safe, zero strips!)
                     float litMask = mix(1.0, shadow, u_DayFactor);
-                    if (u_EnableContactAo == 1 && centerMask.g > 0.85) {
-                        float ao = clamp(depthDiffSum * 16.0, 0.0, 0.24);
+                    if (u_EnableContactAo == 1 && centerMask.g > 0.85 && worldDist < 48.0) {
+                        float ao = clamp(aoSum * 0.06, 0.0, 0.18);
                         litMask = min(litMask, 1.0 - ao);
                     }
 
@@ -511,10 +525,10 @@ public final class VoxelRayShaderProgram {
                     vec3 lit = color * u_DynamicLitTint;
                     color = mix(shaded, lit, litMask);
 
-                    // Fancy: Rain wetness specular sheen on upward-facing ground surfaces
-                    if (u_EnableWetSheen == 1 && u_RainLevel > 0.05) {
-                        float sheen = centerMask.a * u_RainLevel * 0.16 * (1.0 - smoothstep(0.85, 0.99, centerMask.b));
-                        color = mix(color, u_DynamicHazeColor * 1.15, sheen);
+                    // Rain wetness specular sheen on upward-facing ground surfaces
+                    if (u_EnableWetSheen == 1 && u_RainLevel > 0.05 && worldDist < 64.0) {
+                        float sheen = centerMask.a * u_RainLevel * 0.14 * (1.0 - smoothstep(24.0, 64.0, worldDist));
+                        color = mix(color, u_DynamicHazeColor * 1.12, sheen);
                     }
                 }
 
@@ -538,7 +552,7 @@ public final class VoxelRayShaderProgram {
                     color += u_DynamicLitTint * (shaft * 0.045 * radial);
                 }
 
-                // Fancy: Warm bloom glow on bright sunlit highlights (fixed full-res radius, never blurry on 3x3/4x4!)
+                // Tight highlight-only bloom (threshold 0.84 so terrain stays crisp & vibrant, never milky!)
                 if (u_EnableBloom == 1) {
                     vec3 bAcc = vec3(0.0);
                     vec2 bStep = u_ScreenTexelSize * 2.0;
@@ -546,32 +560,39 @@ public final class VoxelRayShaderProgram {
                     vec3 s1 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x,  bStep.y), vec2(0.001), vec2(0.999))).rgb;
                     vec3 s2 = texture(u_SceneColor, clamp(vUv + vec2( bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
                     vec3 s3 = texture(u_SceneColor, clamp(vUv + vec2(-bStep.x, -bStep.y), vec2(0.001), vec2(0.999))).rgb;
-                    bAcc += max(s0 - vec3(0.72), vec3(0.0));
-                    bAcc += max(s1 - vec3(0.72), vec3(0.0));
-                    bAcc += max(s2 - vec3(0.72), vec3(0.0));
-                    bAcc += max(s3 - vec3(0.72), vec3(0.0));
-                    color += bAcc * 0.14;
+                    bAcc += max(s0 - vec3(0.84), vec3(0.0));
+                    bAcc += max(s1 - vec3(0.84), vec3(0.0));
+                    bAcc += max(s2 - vec3(0.84), vec3(0.0));
+                    bAcc += max(s3 - vec3(0.84), vec3(0.0));
+                    color += bAcc * 0.11;
                 }
 
-                // Fancy: Dynamic atmospheric distance haze
-                if (u_EnableAtmoHaze == 1 && centerMask.g > 0.5) {
-                    float distFactor = smoothstep(0.90, 0.998, centerMask.b);
-                    float hazeAmt = (0.24 + u_RainLevel * 0.22) * distFactor;
-                    color = mix(color, u_DynamicHazeColor, hazeAmt);
-                }
-
+                // Vibrant color grading BEFORE horizon fog so terrain colors stay rich & punchy!
                 color *= u_AmbientBrightness * u_Exposure;
-                color = mix(color, max((color - 0.5) * u_Contrast + 0.5, vec3(0.0)), 0.65);
+                color = max((color - 0.5) * u_Contrast + 0.5, vec3(0.0));
 
                 if (u_EnableAces == 1) {
-                    color = mix(color, acesFilmic(color * 1.05), 0.55);
+                    color = mix(color, acesFilmic(color * 1.12), 0.42);
                 }
 
                 float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
                 float maxC = max(color.r, max(color.g, color.b));
                 float minC = min(color.r, min(color.g, color.b));
-                float satAmount = clamp(mix(1.0, u_Saturation, 0.6) + u_Vibrance * 0.45 * (1.0 - (maxC - minC)), 0.85, 1.35);
+                float satAmount = clamp(u_Saturation + u_Vibrance * (1.0 - (maxC - minC)), 0.90, 1.50);
                 color = mix(vec3(luma), color, satAmount);
+
+                // Clean linear Distance Fog (ON by default at 7 chunks = 112 blocks) + subtle far haze
+                if (centerMask.g > 0.5) {
+                    if (u_EnableDistanceFog == 1) {
+                        float fogStart = u_FogDistanceBlocks * 0.55;
+                        float fogEnd = u_FogDistanceBlocks;
+                        float fogAmt = smoothstep(fogStart, fogEnd, worldDist);
+                        color = mix(color, u_DynamicHazeColor, fogAmt * 0.92);
+                    } else if (u_EnableAtmoHaze == 1) {
+                        float hazeAmt = smoothstep(64.0, 170.0, worldDist) * (0.20 + u_RainLevel * 0.20);
+                        color = mix(color, u_DynamicHazeColor, hazeAmt);
+                    }
+                }
 
                 if (u_EnableVignette == 1) {
                     vec2 vc = vUv - vec2(0.5);
@@ -731,8 +752,8 @@ public final class VoxelRayShaderProgram {
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, shadowTex);
             GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, sw, sh, 0,
                     GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
 

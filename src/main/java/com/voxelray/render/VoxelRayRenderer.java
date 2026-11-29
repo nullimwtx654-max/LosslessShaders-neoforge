@@ -676,6 +676,10 @@ public final class VoxelRayRenderer {
                 VoxelRayConfig.CLIENT.enableContactAo.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableBloom"),
                 VoxelRayConfig.CLIENT.enableBloom.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableDistanceFog"),
+                VoxelRayConfig.CLIENT.enableDistanceFog.get() ? 1 : 0);
+        GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_FogDistanceBlocks"),
+                VoxelRayConfig.CLIENT.fogDistanceChunks.get() * 16.0f);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAtmoHaze"),
                 VoxelRayConfig.CLIENT.enableAtmoHaze.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableWetSheen"),
