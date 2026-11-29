@@ -107,6 +107,9 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.BooleanValue includeModdedEntities;
         public final ModConfigSpec.BooleanValue enableComplexBlockRays;
         public final ModConfigSpec.BooleanValue enableSubBlockVoxels;
+        public final ModConfigSpec.BooleanValue enableDynamicLights;
+        public final ModConfigSpec.IntValue dynamicLightChunkRadius;
+        public final ModConfigSpec.BooleanValue earlyRayStop;
         public final ModConfigSpec.BooleanValue debugVoxelView;
 
         // Fancy shader effects
@@ -174,6 +177,15 @@ public final class VoxelRayConfig {
             enableSubBlockVoxels = builder
                     .comment("[VERY EXPERIMENTAL] Subdivides nearby blocks into 4x4x4 micro-voxels (64 sub-voxels per block) from their collision/shape boxes so fences, stairs, slabs, walls, and doors cast exact sub-block shadows.")
                     .define("enableSubBlockVoxels", false);
+            enableDynamicLights = builder
+                    .comment("[BETA / EXPERIMENTAL / UNOPTIMIZED] Raytraced stackable colored dynamic lights for light-emitting blocks and held/glowing entities within the configured chunk area.")
+                    .define("enableDynamicLights", false);
+            dynamicLightChunkRadius = builder
+                    .comment("Chunk grid size (N x N chunks around player) scanned for beta Dynamic Lights (default 4 = 4x4 chunks).")
+                    .defineInRange("dynamicLightChunkRadius", 4, 2, 8);
+            earlyRayStop = builder
+                    .comment("[BETA] Stop rays immediately on first solid hit for maximum performance (ON by default).")
+                    .define("earlyRayStop", true);
             debugVoxelView = builder
                     .comment("[DEBUG] Visualize the 64-tree voxelization and 4x4x4 micro-voxel grid directly in world space.")
                     .define("debugVoxelView", false);

@@ -5,7 +5,11 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
+import com.voxelray.voxel.DynamicLightScanner;
 import com.voxelray.voxel.SubVoxelGridBuilder;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ShieldItem;
 import com.voxelray.voxel.VoxelTreeBuilder;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -61,6 +65,7 @@ import java.util.List;
 public final class VoxelRayRenderer {
     private static final VoxelTreeBuilder TREE_BUILDER = new VoxelTreeBuilder();
     private static final SubVoxelGridBuilder SUB_VOXEL_BUILDER = new SubVoxelGridBuilder();
+    private static final DynamicLightScanner DYN_LIGHT_SCANNER = new DynamicLightScanner();
     private static final VoxelRayShaderProgram SHADERS = new VoxelRayShaderProgram();
 
     // Smoothly lerped dynamic atmosphere colors so biome/weather/time transitions never snap
@@ -107,6 +112,9 @@ public final class VoxelRayRenderer {
         if (VoxelRayConfig.CLIENT.enableSubBlockVoxels.get()) {
             SUB_VOXEL_BUILDER.update(level, mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ());
         }
+        if (VoxelRayConfig.CLIENT.enableDynamicLights.get()) {
+            DYN_LIGHT_SCANNER.updateBlockLights(level, mc.player.chunkPosition().x, mc.player.chunkPosition().z, mc.player.position());
+        }
     }
 
     @SubscribeEvent
@@ -114,6 +122,7 @@ public final class VoxelRayRenderer {
         if (event.getLevel().isClientSide()) {
             TREE_BUILDER.invalidateBlock(event.getPos());
             SUB_VOXEL_BUILDER.markDirty();
+            DYN_LIGHT_SCANNER.markDirty();
         }
     }
 
@@ -121,6 +130,7 @@ public final class VoxelRayRenderer {
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         TREE_BUILDER.destroy();
         SUB_VOXEL_BUILDER.destroy();
+        DYN_LIGHT_SCANNER.clear();
         SHADERS.destroy();
         paletteInitialized = false;
         rayLockActive = false;
@@ -174,15 +184,16 @@ public final class VoxelRayRenderer {
                     w * 0.42f, torsoH * 0.5f, w * 0.22f, bc, bs);
 
             if (accuracy >= 1 && count + 2 <= max) {
-                // Parts 3 & 4: Swinging Left & Right Legs
-                float legH = h * 0.37f;
+                // Parts 3 & 4: Swinging Left & Right Legs (extended -0.06 into ground contact so feet shadows never detach!)
+                float legH = h * 0.38f + 0.06f;
                 float legOffX = w * 0.21f;
+                float legCy = (float) pos.y + legH * 0.5f - 0.06f;
                 count = putPart(centers, halfs, rots, count,
-                        (float) pos.x + rx * legOffX + fx * walkSwing, (float) pos.y + legH * 0.5f, (float) pos.z + rz * legOffX + fz * walkSwing,
-                        w * 0.19f, legH * 0.5f, w * 0.19f, bc, bs);
+                        (float) pos.x + rx * legOffX + fx * walkSwing, legCy, (float) pos.z + rz * legOffX + fz * walkSwing,
+                        w * 0.20f, legH * 0.5f, w * 0.20f, bc, bs);
                 count = putPart(centers, halfs, rots, count,
-                        (float) pos.x - rx * legOffX - fx * walkSwing, (float) pos.y + legH * 0.5f, (float) pos.z - rz * legOffX - fz * walkSwing,
-                        w * 0.19f, legH * 0.5f, w * 0.19f, bc, bs);
+                        (float) pos.x - rx * legOffX - fx * walkSwing, legCy, (float) pos.z - rz * legOffX - fz * walkSwing,
+                        w * 0.20f, legH * 0.5f, w * 0.20f, bc, bs);
             }
             if (accuracy >= 2 && count + 2 <= max) {
                 // Parts 5 & 6: Swinging Left & Right Arms
@@ -194,6 +205,33 @@ public final class VoxelRayRenderer {
                 count = putPart(centers, halfs, rots, count,
                         (float) pos.x - rx * armOffX + fx * walkSwing, torsoY, (float) pos.z - rz * armOffX + fz * walkSwing,
                         w * 0.17f, armH * 0.5f, w * 0.17f, bc, bs);
+            }
+            // Held items in Mainhand & Offhand cast real 3D shadows!
+            if (entity instanceof LivingEntity le) {
+                ItemStack mainItem = le.getMainHandItem();
+                if (!mainItem.isEmpty() && count < max) {
+                    boolean isBlock = mainItem.getItem() instanceof BlockItem;
+                    boolean isShield = mainItem.getItem() instanceof ShieldItem;
+                    float handX = (float) pos.x + rx * (w * 0.64f) + fx * (0.36f - walkSwing);
+                    float handY = torsoY - 0.08f;
+                    float handZ = (float) pos.z + rz * (w * 0.64f) + fz * (0.36f - walkSwing);
+                    float hx = isShield ? 0.22f : (isBlock ? 0.19f : 0.09f);
+                    float hy = isShield ? 0.42f : (isBlock ? 0.19f : 0.28f);
+                    float hz = isShield ? 0.08f : (isBlock ? 0.19f : 0.34f);
+                    count = putPart(centers, halfs, rots, count, handX, handY, handZ, hx, hy, hz, bc, bs);
+                }
+                ItemStack offItem = le.getOffhandItem();
+                if (!offItem.isEmpty() && count < max) {
+                    boolean isBlock = offItem.getItem() instanceof BlockItem;
+                    boolean isShield = offItem.getItem() instanceof ShieldItem;
+                    float handX = (float) pos.x - rx * (w * 0.64f) + fx * (0.34f + walkSwing);
+                    float handY = torsoY - 0.08f;
+                    float handZ = (float) pos.z - rz * (w * 0.64f) + fz * (0.34f + walkSwing);
+                    float hx = isShield ? 0.22f : (isBlock ? 0.19f : 0.09f);
+                    float hy = isShield ? 0.42f : (isBlock ? 0.19f : 0.26f);
+                    float hz = isShield ? 0.08f : (isBlock ? 0.19f : 0.30f);
+                    count = putPart(centers, halfs, rots, count, handX, handY, handZ, hx, hy, hz, bc, bs);
+                }
             }
         } else {
             // Quadruped / non-humanoid / modded entity: posed body + head (plus legs on high accuracy)
@@ -435,6 +473,8 @@ public final class VoxelRayRenderer {
         int prevTex1 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
         int prevTex2 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        GL13.glActiveTexture(GL13.GL_TEXTURE3);
+        int prevTex3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         int[] prevViewport = new int[4];
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
         boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
@@ -559,6 +599,9 @@ public final class VoxelRayRenderer {
                 VoxelRayConfig.CLIENT.enableDistanceFog.get() ? 1 : 0);
         GL20.glUniform1f(GL20.glGetUniformLocation(rayProg, "u_FogDistanceBlocks"),
                 VoxelRayConfig.CLIENT.fogDistanceChunks.get() * 16.0f);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_IsNight"), (dayFactor <= 0.01f) ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EarlyRayStop"),
+                VoxelRayConfig.CLIENT.earlyRayStop.get() ? 1 : 0);
 
         // Experimental: Posed 3D model targeted rays (Player &/or nearby Entities)
         boolean playerRays = VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get();
@@ -634,6 +677,38 @@ public final class VoxelRayRenderer {
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
+        // 2a. [BETA] Raytraced stackable Dynamic Lights pass (reuses bound depth & 64-tree voxel textures!)
+        boolean dynLightsOn = VoxelRayConfig.CLIENT.enableDynamicLights.get() && SHADERS.getDynLightProgram() != 0;
+        int dynLightCount = 0;
+        if (dynLightsOn) {
+            dynLightCount = DYN_LIGHT_SCANNER.prepareFrameLights(level, camPos, partialTick);
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getDynLightFbo());
+            GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
+            int dlProg = SHADERS.getDynLightProgram();
+            GL20.glUseProgram(dlProg);
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_SceneDepth"), 0);
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_VoxelTree"), 1);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                FloatBuffer matBuf = stack.mallocFloat(16);
+                invProjView.get(matBuf);
+                GL20.glUniformMatrix4fv(GL20.glGetUniformLocation(dlProg, "u_InvProjView"), false, matBuf);
+            }
+            GL20.glUniform3f(GL20.glGetUniformLocation(dlProg, "u_CameraPos"),
+                    (float) camPos.x, (float) camPos.y, (float) camPos.z);
+            GL20.glUniform3i(GL20.glGetUniformLocation(dlProg, "u_GridMinBlock"),
+                    TREE_BUILDER.getGridMinBlockX(), TREE_BUILDER.getGridMinBlockY(), TREE_BUILDER.getGridMinBlockZ());
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_GridDiameter"), TREE_BUILDER.getGridDiameter());
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_SectionHeight"), VoxelTreeBuilder.SECTION_HEIGHT);
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_EarlyRayStop"),
+                    VoxelRayConfig.CLIENT.earlyRayStop.get() ? 1 : 0);
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_DynLightCount"), dynLightCount);
+            if (dynLightCount > 0) {
+                GL20.glUniform4fv(GL20.glGetUniformLocation(dlProg, "u_DynLightPosRad"), DYN_LIGHT_SCANNER.getPosRadBuffer());
+                GL20.glUniform3fv(GL20.glGetUniformLocation(dlProg, "u_DynLightCol"), DYN_LIGHT_SCANNER.getColBuffer());
+            }
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+        }
+
         // Unbind depth, voxel, and sub-voxel textures before adapt/composite passes
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
@@ -680,6 +755,11 @@ public final class VoxelRayRenderer {
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, currentAdaptTex);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_AdaptTex"), 2);
+
+        GL13.glActiveTexture(GL13.GL_TEXTURE3);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SHADERS.getDynLightTex());
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_DynLightTex"), 3);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableDynamicLights"), (dynLightsOn && dynLightCount > 0) ? 1 : 0);
 
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_ShadowTexelSize"),
                 1.0f / SHADERS.getShadowWidth(), 1.0f / SHADERS.getShadowHeight());
@@ -740,6 +820,8 @@ public final class VoxelRayRenderer {
         }
 
         // Restore full GL & GlStateManager state cleanly (prevents conflicts with The Broken Script PostChain/EffectInstance shaders)
+        GL13.glActiveTexture(GL13.GL_TEXTURE3);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex3);
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex2);
         GL13.glActiveTexture(GL13.GL_TEXTURE1);

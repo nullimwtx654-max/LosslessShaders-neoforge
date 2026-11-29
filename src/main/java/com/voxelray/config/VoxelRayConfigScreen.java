@@ -255,9 +255,26 @@ public final class VoxelRayConfigScreen extends Screen {
             y += step;
 
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableSubBlockVoxels.get())
-                    .create(leftX, y, colW * 2 + gap, btnH,
-                            Component.literal("[VERY EXP] Sub-Block 4x4x4 Micro-Voxels"),
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("Micro-Voxels"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enableSubBlockVoxels.set(val)));
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.earlyRayStop.get())
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("[BETA] Early Stop"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.earlyRayStop.set(val)));
+            y += step;
+
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableDynamicLights.get())
+                    .create(leftX, y, colW, btnH,
+                            Component.literal("[BETA] Dynamic Light"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.enableDynamicLights.set(val)));
+            List<Integer> dlVals = List.of(2, 4, 6, 8);
+            addRenderableWidget(CycleButton.<Integer>builder(val -> Component.literal(val + "x" + val + " ch"))
+                    .withValues(dlVals)
+                    .withInitialValue(nearest(dlVals, VoxelRayConfig.CLIENT.dynamicLightChunkRadius.get()))
+                    .create(rightX, y, colW, btnH,
+                            Component.literal("Light Area"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.dynamicLightChunkRadius.set(val)));
         } else {
             // DEBUG TAB
             y += 18;
