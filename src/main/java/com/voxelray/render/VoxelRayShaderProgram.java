@@ -27,11 +27,13 @@ public final class VoxelRayShaderProgram {
 
     private static final String RAY_SHADOW_FRAG = """
             #version 330 core
+            precision highp float;
+            precision highp int;
             in vec2 vUv;
             out vec4 outShadow;
 
-            uniform sampler2D u_SceneDepth;
-            uniform sampler2D u_VoxelTree;
+            uniform highp sampler2D u_SceneDepth;
+            uniform highp sampler2D u_VoxelTree;
             uniform sampler2D u_SubVoxelGrid;
             uniform int u_EnableSubBlockVoxels;
             uniform ivec3 u_SubGridMin;
@@ -251,8 +253,19 @@ public final class VoxelRayShaderProgram {
 
                 // Ray state: 1.0 = unobstructed sunlight, 0.0 = attenuated/shadowed (non-stackable)
                 // Thin non-block foliage (grass/ferns/vines) skips back-face cutoff so cross-quads never turn dark/blurry
+                vec3 viewDir = worldRel.xyz / max(camDist, 1e-4);
                 ivec3 selfBlock = ivec3(floor(worldPos - normal * 0.04));
-                bool isSelfGlass = (u_HasRayGlassGrid == 1) && (fetchRayGlass(selfBlock).a > 0.25);
+                ivec3 behindBlock = ivec3(floor(worldPos + viewDir * 0.06));
+                ivec3 frontBlock = ivec3(floor(worldPos - viewDir * 0.06));
+                bool isSelfGlass = (u_HasRayGlassGrid == 1) && (
+                    fetchRayGlass(selfBlock).a > 0.25 ||
+                    fetchRayGlass(behindBlock).a > 0.25 ||
+                    fetchRayGlass(frontBlock).a > 0.25
+                );
+                if (isSelfGlass) {
+                    if (fetchRayGlass(behindBlock).a > 0.25) selfBlock = behindBlock;
+                    else if (fetchRayGlass(frontBlock).a > 0.25) selfBlock = frontBlock;
+                }
 
                 float shadowVal = 1.0;
                 if (u_IsNight == 1) {
@@ -422,11 +435,13 @@ public final class VoxelRayShaderProgram {
     // Outputs RGB = raytraced stacked light, A = occluded shadow ratio (cancels vanilla light ONLY behind real occluders!).
     private static final String DYN_LIGHT_FRAG = """
             #version 330 core
+            precision highp float;
+            precision highp int;
             in vec2 vUv;
             out vec4 outDynLight;
 
-            uniform sampler2D u_SceneDepth;
-            uniform sampler2D u_VoxelTree;
+            uniform highp sampler2D u_SceneDepth;
+            uniform highp sampler2D u_VoxelTree;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
             uniform ivec3 u_GridMinBlock;
@@ -434,10 +449,23 @@ public final class VoxelRayShaderProgram {
             uniform int u_SectionHeight;
             uniform int u_EarlyRayStop;
 
+            uniform highp sampler2D u_DynLightListTex;
             uniform int u_DynLightCount;
             uniform float u_DynAreaHalfBlocks;
-            uniform vec4 u_DynLightPosRad[24];
-            uniform vec3 u_DynLightCol[24];
+
+            float unpackS16(float loNorm, float hiNorm, float rng) {
+                float lo = floor(loNorm * 255.0 + 0.5);
+                float hi = floor(hiNorm * 255.0 + 0.5);
+                float iv = lo + hi * 256.0;
+                return (iv / 65535.0) * (2.0 * rng) - rng;
+            }
+
+            float unpackU16(float loNorm, float hiNorm, float maxV) {
+                float lo = floor(loNorm * 255.0 + 0.5);
+                float hi = floor(hiNorm * 255.0 + 0.5);
+                float iv = lo + hi * 256.0;
+                return (iv / 65535.0) * maxV;
+            }
 
             uint fetchU32(int idx32) {
                 vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
@@ -528,9 +556,19 @@ public final class VoxelRayShaderProgram {
                 float rawStrength = 0.0;
                 float visStrength = 0.0;
 
-                for (int li = 0; li < u_DynLightCount; li++) {
-                    vec3 lPos = u_DynLightPosRad[li].xyz;
-                    float lRad = u_DynLightPosRad[li].w;
+                for (int li = 0; li < 24; li++) {
+                    if (li >= u_DynLightCount) break;
+                    int tx = li * 4;
+                    vec4 t0 = texelFetch(u_DynLightListTex, ivec2(tx, 0), 0);
+                    vec4 t1 = texelFetch(u_DynLightListTex, ivec2(tx + 1, 0), 0);
+                    vec3 lCol = texelFetch(u_DynLightListTex, ivec2(tx + 2, 0), 0).rgb;
+                    vec3 lRel = vec3(
+                        unpackS16(t0.r, t0.g, 64.0),
+                        unpackS16(t0.b, t0.a, 64.0),
+                        unpackS16(t1.r, t1.g, 64.0)
+                    );
+                    float lRad = unpackU16(t1.b, t1.a, 32.0);
+                    vec3 lPos = lRel + u_CameraPos;
                     vec3 toL = lPos - safeOrigin;
                     float dist = length(toL);
                     if (dist >= lRad || dist < 0.05) continue;
@@ -555,7 +593,7 @@ public final class VoxelRayShaderProgram {
                     for (int s = 0; s < maxSt; s++) {
                         if (cell == lightCell || tCur >= maxT) break;
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) break;
-                        if (tCur > 0.08 && isVoxelOccupied(cell)) {
+                        if (tCur > 0.14 && isVoxelOccupied(cell)) {
                             if (u_EarlyRayStop == 1) {
                                 vis = 0.0;
                                 break;
@@ -581,7 +619,7 @@ public final class VoxelRayShaderProgram {
 
                     visStrength += falloff * vis;
                     if (vis > 0.01) {
-                        rayLight += u_DynLightCol[li] * (falloff * vis);
+                        rayLight += lCol * (falloff * vis);
                     }
                 }
 
@@ -596,12 +634,14 @@ public final class VoxelRayShaderProgram {
     // Colored sunlight pass: tints & slightly dims sunlight rays passing through colored transparent blocks within 4 chunks
     private static final String COLORED_SUN_FRAG = """
             #version 330 core
+            precision highp float;
+            precision highp int;
             in vec2 vUv;
             out vec4 outColoredSun;
 
-            uniform sampler2D u_SceneDepth;
-            uniform sampler2D u_VoxelTree;
-            uniform sampler2D u_ColoredGlassGrid;
+            uniform highp sampler2D u_SceneDepth;
+            uniform highp sampler2D u_VoxelTree;
+            uniform highp sampler2D u_ColoredGlassGrid;
             uniform ivec3 u_ColoredMin;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
@@ -694,8 +734,9 @@ public final class VoxelRayShaderProgram {
                 vec3 viewDir = worldRel.xyz / max(camDist, 1e-4);
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
 
-                ivec3 surfaceBlock = ivec3(floor(worldPos + viewDir * 0.04));
-                if (fetchColoredGlass(surfaceBlock).a > 0.25) {
+                ivec3 surfaceBlockA = ivec3(floor(worldPos + viewDir * 0.06));
+                ivec3 surfaceBlockB = ivec3(floor(worldPos - viewDir * 0.06));
+                if (fetchColoredGlass(surfaceBlockA).a > 0.25 || fetchColoredGlass(surfaceBlockB).a > 0.25) {
                     outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
                     return;
                 }
@@ -709,7 +750,8 @@ public final class VoxelRayShaderProgram {
                     dir = normalize(u_SunDir);
                 }
 
-                vec3 rPos = worldPos - viewDir * (0.06 + camDist * 0.0025);
+                // Strictly view-independent ray origin along sun direction (zero shape stretching with camera distance/angle!)
+                vec3 rPos = worldPos + vec3(0.0, 0.02, 0.0) + dir * 0.05;
                 ivec3 cell = ivec3(floor(rPos));
                 ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                 vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
@@ -767,10 +809,12 @@ public final class VoxelRayShaderProgram {
 
     private static final String ADAPT_FRAG = """
             #version 330 core
+            precision highp float;
+            precision highp int;
             in vec2 vUv;
             out vec4 outAdapt;
 
-            uniform sampler2D u_ShadowMask;
+            uniform highp sampler2D u_ShadowMask;
             uniform sampler2D u_PrevAdapt;
             uniform int u_FirstFrame;
 
@@ -800,11 +844,13 @@ public final class VoxelRayShaderProgram {
 
     private static final String COMPOSITE_GRADE_FRAG = """
             #version 330 core
+            precision highp float;
+            precision highp int;
             in vec2 vUv;
             out vec4 fragColor;
 
             uniform sampler2D u_SceneColor;
-            uniform sampler2D u_ShadowMask;
+            uniform highp sampler2D u_ShadowMask;
             uniform sampler2D u_AdaptTex;
             uniform sampler2D u_DynLightTex;
             uniform int u_EnableDynamicLights;
@@ -927,9 +973,23 @@ public final class VoxelRayShaderProgram {
                     float sunBoost = mix(1.0, u_SunlitBrightness, u_DayFactor * (1.0 - u_RainLevel * 0.7));
                     vec3 lit = color * u_DynamicLitTint * sunBoost;
                     if (u_HasColoredSun == 1 && u_DayFactor > 0.05) {
-                        vec4 cSun = texture(u_ColoredSunTex, vUv);
-                        if (cSun.a > 0.01) {
-                            lit = mix(lit, lit * cSun.rgb, cSun.a);
+                        // Depth-aware 4-tap bilateral upsampling so colored light stays crisp & never makes weird far shapes!
+                        vec3 csAcc = vec3(0.0);
+                        float csA = 0.0;
+                        float csW = 0.0;
+                        for (int ci = 0; ci < 4; ci++) {
+                            vec2 cuv = clamp(vUv + offsets[ci] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
+                            vec4 cm = texture(u_ShadowMask, cuv);
+                            float cw = cm.g * exp(-abs(centerMask.b - cm.b) * 220.0);
+                            vec4 cTap = texture(u_ColoredSunTex, cuv);
+                            csAcc += cTap.rgb * (cTap.a * cw);
+                            csA += cTap.a * cw;
+                            csW += cw;
+                        }
+                        if (csW > 0.0001 && csA > 0.001) {
+                            vec3 cTint = csAcc / csA;
+                            float cBlend = clamp(csA / csW, 0.0, 1.0);
+                            lit = mix(lit, lit * cTint, cBlend);
                         }
                     }
                     color = mix(shaded, lit, litMask);
@@ -1238,8 +1298,8 @@ public final class VoxelRayShaderProgram {
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, coloredSunTex);
             GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, sw, sh, 0,
                     GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
-            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
             GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
 

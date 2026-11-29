@@ -696,17 +696,21 @@ public final class VoxelRayRenderer {
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // 2a. [BETA] Raytraced stackable Dynamic Lights pass (reuses bound depth & 64-tree voxel textures!)
+        // 2a. [BETA] Raytraced stackable Dynamic Lights pass (texture-packed 96x1 GL_RGBA8 -> ZERO OpenLTW uniform-array bugs!)
         boolean dynLightsOn = VoxelRayConfig.CLIENT.enableDynamicLights.get() && SHADERS.getDynLightProgram() != 0;
         int dynLightCount = 0;
         if (dynLightsOn) {
             dynLightCount = DYN_LIGHT_SCANNER.prepareFrameLights(level, camPos, partialTick);
+            int dlListTexId = DYN_LIGHT_SCANNER.uploadLightTexture(); // preserves GL_TEXTURE0 safely!
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, SHADERS.getDynLightFbo());
             GL11.glViewport(0, 0, SHADERS.getShadowWidth(), SHADERS.getShadowHeight());
             int dlProg = SHADERS.getDynLightProgram();
             GL20.glUseProgram(dlProg);
             GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_SceneDepth"), 0);
             GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_VoxelTree"), 1);
+            GL13.glActiveTexture(GL13.GL_TEXTURE2);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, dlListTexId);
+            GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_DynLightListTex"), 2);
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 FloatBuffer matBuf = stack.mallocFloat(16);
                 invProjView.get(matBuf);
@@ -723,10 +727,6 @@ public final class VoxelRayRenderer {
             GL20.glUniform1i(GL20.glGetUniformLocation(dlProg, "u_DynLightCount"), dynLightCount);
             GL20.glUniform1f(GL20.glGetUniformLocation(dlProg, "u_DynAreaHalfBlocks"),
                     (VoxelRayConfig.CLIENT.dynamicLightChunkRadius.get() * 0.5f) * 16.0f);
-            if (dynLightCount > 0) {
-                GL20.glUniform4fv(GL20.glGetUniformLocation(dlProg, "u_DynLightPosRad"), DYN_LIGHT_SCANNER.getPosRadBuffer());
-                GL20.glUniform3fv(GL20.glGetUniformLocation(dlProg, "u_DynLightCol"), DYN_LIGHT_SCANNER.getColBuffer());
-            }
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
         }
 

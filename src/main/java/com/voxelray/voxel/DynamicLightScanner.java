@@ -19,6 +19,14 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
+import org.lwjgl.system.MemoryUtil;
+
+import java.nio.ByteBuffer;
 import java.util.List;
 
 /**
@@ -47,8 +55,10 @@ public final class DynamicLightScanner {
     }
 
     private final List<LightSource> blockLights = new ArrayList<>(64);
-    private final float[] posRadBuf = new float[MAX_LIGHTS * 4];
-    private final float[] colBuf = new float[MAX_LIGHTS * 3];
+    private static final int LIGHT_TEX_W = MAX_LIGHTS * 4; // 96x1 GL_RGBA8
+    private final byte[] texBytes = new byte[LIGHT_TEX_W * 4];
+    private int glLightTexId = 0;
+    private boolean texAllocated = false;
     private int activeCount = 0;
     private int tickCounter = 0;
 
@@ -145,13 +155,22 @@ public final class DynamicLightScanner {
         activeCount = Math.min(MAX_LIGHTS, all.size());
         for (int i = 0; i < activeCount; i++) {
             LightSource l = all.get(i);
-            posRadBuf[i * 4] = l.x;
-            posRadBuf[i * 4 + 1] = l.y;
-            posRadBuf[i * 4 + 2] = l.z;
-            posRadBuf[i * 4 + 3] = l.radius;
-            colBuf[i * 3] = l.r;
-            colBuf[i * 3 + 1] = l.g;
-            colBuf[i * 3 + 2] = l.b;
+            float dx = (float) (l.x - camPos.x);
+            float dy = (float) (l.y - camPos.y);
+            float dz = (float) (l.z - camPos.z);
+            int base = i * 16; // 4 texels * 4 bytes
+            putSigned16(texBytes, base, dx, 64.0f);
+            putSigned16(texBytes, base + 2, dy, 64.0f);
+            putSigned16(texBytes, base + 4, dz, 64.0f);
+            putUnsigned16(texBytes, base + 6, l.radius, 32.0f);
+            texBytes[base + 8] = (byte) Math.max(0, Math.min(255, Math.round(l.r * 255.0f)));
+            texBytes[base + 9] = (byte) Math.max(0, Math.min(255, Math.round(l.g * 255.0f)));
+            texBytes[base + 10] = (byte) Math.max(0, Math.min(255, Math.round(l.b * 255.0f)));
+            texBytes[base + 11] = (byte) 255;
+            texBytes[base + 12] = 0;
+            texBytes[base + 13] = 0;
+            texBytes[base + 14] = 0;
+            texBytes[base + 15] = (byte) 255;
         }
         return activeCount;
     }
@@ -220,12 +239,76 @@ public final class DynamicLightScanner {
         }
     }
 
-    public float[] getPosRadBuffer() { return posRadBuf; }
-    public float[] getColBuffer() { return colBuf; }
+    private static void putSigned16(byte[] dst, int off, float val, float range) {
+        float n = Math.max(0.0f, Math.min(1.0f, (val + range) / (2.0f * range)));
+        int iv = Math.round(n * 65535.0f);
+        dst[off] = (byte) (iv & 0xFF);
+        dst[off + 1] = (byte) ((iv >>> 8) & 0xFF);
+    }
+
+    private static void putUnsigned16(byte[] dst, int off, float val, float maxVal) {
+        float n = Math.max(0.0f, Math.min(1.0f, val / maxVal));
+        int iv = Math.round(n * 65535.0f);
+        dst[off] = (byte) (iv & 0xFF);
+        dst[off + 1] = (byte) ((iv >>> 8) & 0xFF);
+    }
+
+    public int uploadLightTexture() {
+        int prevAct = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        int prevTex0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        if (glLightTexId == 0) {
+            glLightTexId = GL11.glGenTextures();
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, glLightTexId);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        }
+        ByteBuffer buf = MemoryUtil.memAlloc(LIGHT_TEX_W * 4);
+        int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+        int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+        int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+        int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+        try {
+            buf.put(texBytes).flip();
+            GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, glLightTexId);
+            if (!texAllocated) {
+                GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8,
+                        LIGHT_TEX_W, 1, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
+                texAllocated = true;
+            } else {
+                GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0,
+                        LIGHT_TEX_W, 1, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
+            }
+        } finally {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex0);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
+            GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevPbo);
+            GL13.glActiveTexture(prevAct);
+            MemoryUtil.memFree(buf);
+        }
+        return glLightTexId;
+    }
+
     public int getActiveCount() { return activeCount; }
 
     public void clear() {
         blockLights.clear();
         activeCount = 0;
+        if (glLightTexId != 0) {
+            GL11.glDeleteTextures(glLightTexId);
+            glLightTexId = 0;
+        }
+        texAllocated = false;
     }
 }
