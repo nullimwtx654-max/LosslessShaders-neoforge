@@ -1,5 +1,6 @@
 package com.voxelray.config;
 
+import com.voxelray.render.VoxelRayRenderer;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
@@ -11,10 +12,8 @@ import net.minecraft.network.chat.Component;
 import java.util.List;
 
 /**
- * 3-tab native NeoForge configuration screen for VoxelRay:
- * Tab 0: Main (Presets, Ray Grid, Shadow Strength, Sun Mode, Edge Blur, Dynamic Tint)
- * Tab 1: Fancy Shaders (God Rays, Contact AO, Bloom, Atmo Haze, Rain Sheen, Far DOF, ACES, Vignette)
- * Tab 2: Experimental / Unrecommended (Targeted 3D-model Player/Entity rays + Weird-shaped block rays)
+ * 4-tab native NeoForge configuration screen for Lossless Shaders:
+ * Tab 0: Main | Tab 1: Fancy | Tab 2: Experimental! | Tab 3: Debug
  */
 public final class VoxelRayConfigScreen extends Screen {
     private static final List<String> PRESETS = List.of("potato", "less_potato", "optimized", "least_potato");
@@ -23,7 +22,7 @@ public final class VoxelRayConfigScreen extends Screen {
     private int activeTab = 0;
 
     public VoxelRayConfigScreen(Screen parent) {
-        super(Component.literal("VoxelRay Settings"));
+        super(Component.literal("Lossless Shaders Settings"));
         this.parent = parent;
     }
 
@@ -52,25 +51,21 @@ public final class VoxelRayConfigScreen extends Screen {
     @Override
     protected void init() {
         int centerX = this.width / 2;
-        int tabW = 98;
+        int tabW = 74;
+        int tabGap = 4;
+        int totalTabW = tabW * 4 + tabGap * 3;
+        int startTabX = centerX - totalTabW / 2;
         int tabY = 24;
 
-        // Top navigation tabs
-        Button t0 = Button.builder(Component.literal(activeTab == 0 ? "[Main]" : "Main"), b -> {
-            activeTab = 0;
-            this.rebuildWidgets();
-        }).bounds(centerX - tabW - 51, tabY, tabW, 18).build();
-        Button t1 = Button.builder(Component.literal(activeTab == 1 ? "[Fancy]" : "Fancy"), b -> {
-            activeTab = 1;
-            this.rebuildWidgets();
-        }).bounds(centerX - 49, tabY, tabW, 18).build();
-        Button t2 = Button.builder(Component.literal(activeTab == 2 ? "[Experimental!]" : "Experimental!"), b -> {
-            activeTab = 2;
-            this.rebuildWidgets();
-        }).bounds(centerX + 53, tabY, tabW, 18).build();
-        addRenderableWidget(t0);
-        addRenderableWidget(t1);
-        addRenderableWidget(t2);
+        String[] labels = {"Main", "Fancy", "Exp!", "Debug"};
+        for (int i = 0; i < 4; i++) {
+            final int tabIdx = i;
+            String lbl = (activeTab == i) ? ("[" + labels[i] + "]") : labels[i];
+            addRenderableWidget(Button.builder(Component.literal(lbl), b -> {
+                activeTab = tabIdx;
+                this.rebuildWidgets();
+            }).bounds(startTabX + i * (tabW + tabGap), tabY, tabW, 18).build());
+        }
 
         int colW = 152;
         int gap = 8;
@@ -78,10 +73,9 @@ public final class VoxelRayConfigScreen extends Screen {
         int rightX = centerX + gap / 2;
         int btnH = 20;
         int step = 24;
-        int y = 52;
+        int y = 50;
 
         if (activeTab == 0) {
-            // MAIN TAB
             addRenderableWidget(CycleButton.<String>builder(val -> Component.literal(presetLabel(val)))
                     .withValues(PRESETS)
                     .withInitialValue(selectedPreset)
@@ -94,7 +88,7 @@ public final class VoxelRayConfigScreen extends Screen {
                             }));
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enabled.get())
                     .create(rightX, y, colW, btnH,
-                            Component.literal("VoxelRay"),
+                            Component.literal("Shaders"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enabled.set(val)));
             y += step;
 
@@ -149,7 +143,6 @@ public final class VoxelRayConfigScreen extends Screen {
                             (btn, val) -> VoxelRayConfig.CLIENT.dynamicTintIntensity.set(val)));
             y += step;
 
-            // Row 5 (Main): Full-width draggable Ambient Brightness slider (50% .. 180%)
             double curBright = VoxelRayConfig.CLIENT.ambientBrightness.get();
             double normBright = Math.max(0.0, Math.min(1.0, (curBright - 0.50) / 1.30));
             addRenderableWidget(new AbstractSliderButton(leftX, y, colW * 2 + gap, btnH,
@@ -167,7 +160,6 @@ public final class VoxelRayConfigScreen extends Screen {
                 }
             });
         } else if (activeTab == 1) {
-            // FANCY SHADERS TAB
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableGodRays.get())
                     .create(leftX, y, colW, btnH,
                             Component.literal("God Rays"),
@@ -206,9 +198,8 @@ public final class VoxelRayConfigScreen extends Screen {
                     .create(rightX, y, colW, btnH,
                             Component.literal("Vignette"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enableVignette.set(val)));
-        } else {
-            // EXPERIMENTAL / UNRECOMMENDED TAB
-            y += 20; // leave room for warning disclaimer banner
+        } else if (activeTab == 2) {
+            y += 18;
             addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get())
                     .create(leftX, y, colW, btnH,
                             Component.literal("Player 3D Rays"),
@@ -247,6 +238,28 @@ public final class VoxelRayConfigScreen extends Screen {
                     .create(rightX, y, colW, btnH,
                             Component.literal("Weird Blocks!"),
                             (btn, val) -> VoxelRayConfig.CLIENT.enableComplexBlockRays.set(val)));
+            y += step;
+
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.enableSubBlockVoxels.get())
+                    .create(leftX, y, colW * 2 + gap, btnH,
+                            Component.literal("[VERY EXP] Sub-Block 4x4x4 Micro-Voxels"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.enableSubBlockVoxels.set(val)));
+        } else {
+            // DEBUG TAB
+            y += 18;
+            addRenderableWidget(CycleButton.onOffBuilder(VoxelRayConfig.CLIENT.debugVoxelView.get())
+                    .create(leftX, y, colW * 2 + gap, btnH,
+                            Component.literal("Voxelization Overlay View"),
+                            (btn, val) -> VoxelRayConfig.CLIENT.debugVoxelView.set(val)));
+            y += step + 4;
+
+            boolean locked = VoxelRayRenderer.isRayLockActive();
+            addRenderableWidget(Button.builder(
+                    Component.literal(locked ? "Unlock Ray Camera (/debug ray lock)" : "Lock 2nd Ray Camera (/debug ray lock)"),
+                    btn -> {
+                        VoxelRayRenderer.toggleRayLockFromUi();
+                        this.rebuildWidgets();
+                    }).bounds(leftX, y, colW * 2 + gap, btnH).build());
         }
 
         addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, btn -> onClose())
@@ -269,7 +282,11 @@ public final class VoxelRayConfigScreen extends Screen {
         if (activeTab == 2) {
             graphics.drawCenteredString(this.font,
                     "UNRECOMMENDED: High CPU/GPU power! Weird-block & 3D entity rays may drop FPS.",
-                    this.width / 2, 50, 0xFFAA44);
+                    this.width / 2, 48, 0xFFAA44);
+        } else if (activeTab == 3) {
+            graphics.drawCenteredString(this.font,
+                    "Tip: Use /debug ray lock in-game to lock a 2nd camera & walk around to view live rays!",
+                    this.width / 2, 48, 0x55FFFF);
         }
     }
 }

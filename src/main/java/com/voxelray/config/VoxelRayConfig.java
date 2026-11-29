@@ -37,6 +37,7 @@ public final class VoxelRayConfig {
                 CLIENT.enablePlayerTargetedRays.set(false);
                 CLIENT.enableEntityTargetedRays.set(false);
                 CLIENT.enableComplexBlockRays.set(false);
+                CLIENT.enableSubBlockVoxels.set(false);
             }
             case "less_potato", "lesspotato" -> {
                 CLIENT.downscaleFactor.set(3);
@@ -53,6 +54,7 @@ public final class VoxelRayConfig {
                 CLIENT.enablePlayerTargetedRays.set(false);
                 CLIENT.enableEntityTargetedRays.set(false);
                 CLIENT.enableComplexBlockRays.set(false);
+                CLIENT.enableSubBlockVoxels.set(false);
             }
             case "optimized" -> {
                 CLIENT.downscaleFactor.set(3);
@@ -104,6 +106,8 @@ public final class VoxelRayConfig {
         public final ModConfigSpec.IntValue entityRayChunkRadius;
         public final ModConfigSpec.BooleanValue includeModdedEntities;
         public final ModConfigSpec.BooleanValue enableComplexBlockRays;
+        public final ModConfigSpec.BooleanValue enableSubBlockVoxels;
+        public final ModConfigSpec.BooleanValue debugVoxelView;
 
         // Fancy shader effects
         public final ModConfigSpec.BooleanValue enableGodRays;
@@ -165,6 +169,12 @@ public final class VoxelRayConfig {
             enableComplexBlockRays = builder
                     .comment("[NON-RECOMMENDED - HIGH POWER COST] Shoot targeted sun rays against exact sub-voxel shapes of weird-shaped blocks (stairs, fences, slabs, modded shapes).")
                     .define("enableComplexBlockRays", false);
+            enableSubBlockVoxels = builder
+                    .comment("[VERY EXPERIMENTAL] Subdivides nearby blocks into 4x4x4 micro-voxels (64 sub-voxels per block) from their collision/shape boxes so fences, stairs, slabs, walls, and doors cast exact sub-block shadows.")
+                    .define("enableSubBlockVoxels", false);
+            debugVoxelView = builder
+                    .comment("[DEBUG] Visualize the 64-tree voxelization and 4x4x4 micro-voxel grid directly in world space.")
+                    .define("debugVoxelView", false);
             builder.pop();
 
             builder.push("fancy_effects");

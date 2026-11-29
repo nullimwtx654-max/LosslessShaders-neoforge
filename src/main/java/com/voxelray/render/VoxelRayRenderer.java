@@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
+import com.voxelray.voxel.SubVoxelGridBuilder;
 import com.voxelray.voxel.VoxelTreeBuilder;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -25,6 +26,9 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -37,6 +41,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryStack;
@@ -52,6 +57,7 @@ import java.util.List;
  */
 public final class VoxelRayRenderer {
     private static final VoxelTreeBuilder TREE_BUILDER = new VoxelTreeBuilder();
+    private static final SubVoxelGridBuilder SUB_VOXEL_BUILDER = new SubVoxelGridBuilder();
     private static final VoxelRayShaderProgram SHADERS = new VoxelRayShaderProgram();
 
     // Smoothly lerped dynamic atmosphere colors so biome/weather/time transitions never snap
@@ -59,6 +65,27 @@ public final class VoxelRayRenderer {
     private static float curShdR = 0.90f, curShdG = 0.92f, curShdB = 0.98f;
     private static float curHazeR = 0.74f, curHazeG = 0.84f, curHazeB = 0.96f;
     private static boolean paletteInitialized = false;
+
+    // Debug /debug ray lock 2nd camera state
+    private static boolean rayLockActive = false;
+    private static boolean pendingRayLockCapture = false;
+    private static Vec3 lockedCamPos = Vec3.ZERO;
+    private static final Matrix4f lockedProjView = new Matrix4f();
+    private static final Matrix4f lockedInvProjView = new Matrix4f();
+
+    public static boolean isRayLockActive() {
+        return rayLockActive || pendingRayLockCapture;
+    }
+
+    public static boolean toggleRayLockFromUi() {
+        if (rayLockActive || pendingRayLockCapture) {
+            rayLockActive = false;
+            pendingRayLockCapture = false;
+            return false;
+        }
+        pendingRayLockCapture = true;
+        return true;
+    }
 
     private VoxelRayRenderer() {
     }
@@ -74,20 +101,27 @@ public final class VoxelRayRenderer {
             return;
         }
         TREE_BUILDER.update(level, mc.player.chunkPosition().x, mc.player.chunkPosition().z);
+        if (VoxelRayConfig.CLIENT.enableSubBlockVoxels.get()) {
+            SUB_VOXEL_BUILDER.update(level, mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ());
+        }
     }
 
     @SubscribeEvent
     public static void onBlockChanged(BlockEvent.NeighborNotifyEvent event) {
         if (event.getLevel().isClientSide()) {
             TREE_BUILDER.invalidateBlock(event.getPos());
+            SUB_VOXEL_BUILDER.markDirty();
         }
     }
 
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         TREE_BUILDER.destroy();
+        SUB_VOXEL_BUILDER.destroy();
         SHADERS.destroy();
         paletteInitialized = false;
+        rayLockActive = false;
+        pendingRayLockCapture = false;
     }
 
     private static int appendPosedEntityModelParts(
@@ -423,6 +457,14 @@ public final class VoxelRayRenderer {
         Matrix4f projView = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
         Matrix4f invProjView = new Matrix4f(projView).invert();
 
+        if (pendingRayLockCapture) {
+            lockedCamPos = camPos;
+            lockedProjView.set(projView);
+            lockedInvProjView.set(invProjView);
+            rayLockActive = true;
+            pendingRayLockCapture = false;
+        }
+
         boolean isTbsDim = "thebrokenscript".equals(level.dimension().location().getNamespace());
         boolean hasHorrorDarkness = mc.player != null && (mc.player.hasEffect(MobEffects.DARKNESS) || mc.player.hasEffect(MobEffects.BLINDNESS));
 
@@ -456,6 +498,17 @@ public final class VoxelRayRenderer {
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, voxelTexId);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_VoxelTree"), 1);
+
+        boolean subVoxelsOn = VoxelRayConfig.CLIENT.enableSubBlockVoxels.get() && SUB_VOXEL_BUILDER.isReady();
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnableSubBlockVoxels"), subVoxelsOn ? 1 : 0);
+        if (subVoxelsOn) {
+            int subTexId = SUB_VOXEL_BUILDER.uploadIfDirty();
+            GL13.glActiveTexture(GL13.GL_TEXTURE2);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, subTexId);
+            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SubVoxelGrid"), 2);
+            GL20.glUniform3i(GL20.glGetUniformLocation(rayProg, "u_SubGridMin"),
+                    SUB_VOXEL_BUILDER.getMinX(), SUB_VOXEL_BUILDER.getMinY(), SUB_VOXEL_BUILDER.getMinZ());
+        }
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             FloatBuffer matBuf = stack.mallocFloat(16);
@@ -534,6 +587,18 @@ public final class VoxelRayRenderer {
             }
         }
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SubBoxCount"), subBoxCount);
+        boolean debugVoxelOn = VoxelRayConfig.CLIENT.debugVoxelView.get();
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_DebugVoxelView"), debugVoxelOn ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_RayLockActive"), rayLockActive ? 1 : 0);
+        if (rayLockActive) {
+            GL20.glUniform3f(GL20.glGetUniformLocation(rayProg, "u_LockedCamPos"),
+                    (float) lockedCamPos.x, (float) lockedCamPos.y, (float) lockedCamPos.z);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                FloatBuffer lBuf = stack.mallocFloat(16);
+                lockedProjView.get(lBuf);
+                GL20.glUniformMatrix4fv(GL20.glGetUniformLocation(rayProg, "u_LockedProjView"), false, lBuf);
+            }
+        }
 
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
@@ -621,6 +686,8 @@ public final class VoxelRayRenderer {
                 VoxelRayConfig.CLIENT.enableVignette.get() ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_EnableAces"),
                 VoxelRayConfig.CLIENT.enableAcesTonemap.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(compProg, "u_DebugOverlayMode"),
+                (debugVoxelOn || rayLockActive) ? 1 : 0);
 
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_Exposure"),
                 VoxelRayConfig.CLIENT.exposure.get().floatValue());
@@ -632,6 +699,12 @@ public final class VoxelRayRenderer {
                 VoxelRayConfig.CLIENT.vibrance.get().floatValue());
 
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+
+        // 4. If /debug ray lock is active, draw live 3D ray beams from the locked 2nd camera!
+        //    Cyan = primary camera-to-world rays | Yellow = lit sun rays | Red = blocked shadow rays
+        if (rayLockActive && SHADERS.getLineProgram() != 0 && mc.player != null) {
+            renderDebugLockedRays(level, mc.player, camPos, projView, sunDirX, sunDirY, sunDirZ);
+        }
 
         // Restore full GL & GlStateManager state cleanly (prevents conflicts with The Broken Script PostChain/EffectInstance shaders)
         GL13.glActiveTexture(GL13.GL_TEXTURE2);
@@ -650,6 +723,92 @@ public final class VoxelRayRenderer {
         if (blendWasEnabled) GlStateManager._enableBlend(); else GlStateManager._disableBlend();
         if (cullWasEnabled) GlStateManager._enableCull(); else GlStateManager._disableCull();
         if (scissorWasEnabled) GlStateManager._enableScissorTest(); else GlStateManager._disableScissorTest();
+    }
+
+
+    private static void renderDebugLockedRays(
+            ClientLevel level, Entity viewer, Vec3 liveCamPos, Matrix4f liveProjView,
+            float sunDirX, float sunDirY, float sunDirZ) {
+        // Build up to 5x5 = 25 primary rays + 25 shadow rays = 50 line segments (100 verts, 6 floats each)
+        float[] verts = new float[512 * 6];
+        int vc = 0;
+
+        // Draw a small bright cyan cross at the locked camera origin
+        float ox = (float) (lockedCamPos.x - liveCamPos.x);
+        float oy = (float) (lockedCamPos.y - liveCamPos.y);
+        float oz = (float) (lockedCamPos.z - liveCamPos.z);
+        vc = putLine(verts, vc, ox - 0.35f, oy, oz, ox + 0.35f, oy, oz, 0.0f, 1.0f, 1.0f);
+        vc = putLine(verts, vc, ox, oy - 0.35f, oz, ox, oy + 0.35f, oz, 0.0f, 1.0f, 1.0f);
+        vc = putLine(verts, vc, ox, oy, oz - 0.35f, ox, oy, oz + 0.35f, 0.0f, 1.0f, 1.0f);
+
+        Vector4f tmp = new Vector4f();
+        for (int gy = 0; gy < 5; gy++) {
+            float ndcY = -0.65f + gy * 0.325f;
+            for (int gx = 0; gx < 5; gx++) {
+                float ndcX = -0.65f + gx * 0.325f;
+                tmp.set(ndcX, ndcY, 1.0f, 1.0f).mul(lockedInvProjView);
+                if (Math.abs(tmp.w) < 1e-5f) continue;
+                Vec3 dir = new Vec3(tmp.x / tmp.w, tmp.y / tmp.w, tmp.z / tmp.w).normalize();
+                Vec3 end = lockedCamPos.add(dir.scale(32.0));
+                BlockHitResult hit = level.clip(new ClipContext(
+                        lockedCamPos, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, viewer));
+                if (hit.getType() != HitResult.Type.BLOCK) continue;
+
+                Vec3 hp = hit.getLocation();
+                float hx = (float) (hp.x - liveCamPos.x);
+                float hy = (float) (hp.y - liveCamPos.y);
+                float hz = (float) (hp.z - liveCamPos.z);
+
+                // Primary ray from locked 2nd camera to hit point (cyan)
+                vc = putLine(verts, vc, ox, oy, oz, hx, hy, hz, 0.1f, 0.85f, 1.0f);
+
+                // Sun ray from hit point toward sun (yellow = lit, red = blocked by shadow caster)
+                Vec3 sunStart = hp.add(sunDirX * 0.15, sunDirY * 0.15, sunDirZ * 0.15);
+                Vec3 sunEnd = sunStart.add(sunDirX * 20.0, sunDirY * 20.0, sunDirZ * 20.0);
+                BlockHitResult sunHit = level.clip(new ClipContext(
+                        sunStart, sunEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, viewer));
+                boolean blocked = (sunHit.getType() == HitResult.Type.BLOCK);
+                Vec3 sEnd = blocked ? sunHit.getLocation() : sunStart.add(sunDirX * 10.0, sunDirY * 10.0, sunDirZ * 10.0);
+                float sx = (float) (sEnd.x - liveCamPos.x);
+                float sy = (float) (sEnd.y - liveCamPos.y);
+                float sz = (float) (sEnd.z - liveCamPos.z);
+                if (blocked) {
+                    vc = putLine(verts, vc, hx, hy, hz, sx, sy, sz, 1.0f, 0.2f, 0.2f);
+                } else {
+                    vc = putLine(verts, vc, hx, hy, hz, sx, sy, sz, 1.0f, 0.92f, 0.2f);
+                }
+            }
+        }
+
+        if (vc == 0) return;
+
+        GL11.glEnable(GL11.GL_DEPTH_TEST);
+        GL11.glDepthMask(false);
+        GL11.glLineWidth(2.0f);
+        GL20.glUseProgram(SHADERS.getLineProgram());
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            FloatBuffer matBuf = stack.mallocFloat(16);
+            liveProjView.get(matBuf);
+            GL20.glUniformMatrix4fv(GL20.glGetUniformLocation(SHADERS.getLineProgram(), "u_ProjView"), false, matBuf);
+            FloatBuffer vBuf = stack.mallocFloat(vc * 6);
+            vBuf.put(verts, 0, vc * 6).flip();
+            GL30.glBindVertexArray(SHADERS.getLineVao());
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, SHADERS.getLineVbo());
+            GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, 0, vBuf);
+            GL11.glDrawArrays(GL11.GL_LINES, 0, vc);
+        }
+    }
+
+    private static int putLine(float[] v, int vc,
+                               float x0, float y0, float z0,
+                               float x1, float y1, float z1,
+                               float r, float g, float b) {
+        if (vc + 2 > 512) return vc;
+        int i = vc * 6;
+        v[i] = x0; v[i + 1] = y0; v[i + 2] = z0; v[i + 3] = r; v[i + 4] = g; v[i + 5] = b;
+        i += 6;
+        v[i] = x1; v[i + 1] = y1; v[i + 2] = z1; v[i + 3] = r; v[i + 4] = g; v[i + 5] = b;
+        return vc + 2;
     }
 
     @SubscribeEvent
@@ -690,6 +849,13 @@ public final class VoxelRayRenderer {
                             ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay shadow edge blur " + (next ? "enabled" : "disabled")), false);
                             return 1;
                         }))
+                        .then(Commands.literal("subvoxel").executes(ctx -> {
+                            boolean next = !VoxelRayConfig.CLIENT.enableSubBlockVoxels.get();
+                            VoxelRayConfig.CLIENT.enableSubBlockVoxels.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
+                            ctx.getSource().sendSuccess(() -> Component.literal("VoxelRay [VERY EXP] 4x4x4 sub-block micro-voxels " + (next ? "enabled" : "disabled")), false);
+                            return 1;
+                        }))
                         .then(Commands.literal("preset")
                                 .then(Commands.argument("name", StringArgumentType.word()).executes(ctx -> {
                                     String name = StringArgumentType.getString(ctx, "name").toLowerCase();
@@ -697,9 +863,29 @@ public final class VoxelRayRenderer {
                                         ctx.getSource().sendFailure(Component.literal("Unknown preset. Use: potato, less_potato, optimized, least_potato"));
                                         return 0;
                                     }
-                                    ctx.getSource().sendSuccess(() -> Component.literal("Applied VoxelRay preset: " + name), false);
+                                    ctx.getSource().sendSuccess(() -> Component.literal("Applied Lossless Shaders preset: " + name), false);
                                     return 1;
                                 })))
+        );
+
+        // /debug ray lock & /debug voxelview commands
+        event.getDispatcher().register(
+                Commands.literal("debug")
+                        .then(Commands.literal("ray")
+                                .then(Commands.literal("lock").executes(ctx -> {
+                                    boolean nowLocked = toggleRayLockFromUi();
+                                    ctx.getSource().sendSuccess(() -> Component.literal(nowLocked
+                                            ? "Lossless Shaders: Locked 2nd ray camera here! Walk away to inspect live rays & shadow frustum."
+                                            : "Lossless Shaders: Unlocked ray camera (back to normal)."), false);
+                                    return 1;
+                                })))
+                        .then(Commands.literal("voxelview").executes(ctx -> {
+                            boolean next = !VoxelRayConfig.CLIENT.debugVoxelView.get();
+                            VoxelRayConfig.CLIENT.debugVoxelView.set(next);
+                            VoxelRayConfig.CLIENT_SPEC.save();
+                            ctx.getSource().sendSuccess(() -> Component.literal("Lossless Shaders voxelization view " + (next ? "enabled" : "disabled")), false);
+                            return 1;
+                        }))
         );
     }
 }

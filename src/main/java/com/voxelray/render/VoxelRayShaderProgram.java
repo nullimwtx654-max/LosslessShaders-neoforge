@@ -32,6 +32,9 @@ public final class VoxelRayShaderProgram {
 
             uniform sampler2D u_SceneDepth;
             uniform sampler2D u_VoxelTree;
+            uniform sampler2D u_SubVoxelGrid;
+            uniform int u_EnableSubBlockVoxels;
+            uniform ivec3 u_SubGridMin;
             uniform mat4 u_InvProjView;
             uniform vec3 u_CameraPos;
             uniform vec3 u_SunDir;
@@ -51,6 +54,11 @@ public final class VoxelRayShaderProgram {
             uniform int u_SubBoxCount;
             uniform vec3 u_SubBoxMin[48];
             uniform vec3 u_SubBoxMax[48];
+            // Debug mode uniforms
+            uniform int u_DebugVoxelView;
+            uniform int u_RayLockActive;
+            uniform vec3 u_LockedCamPos;
+            uniform mat4 u_LockedProjView;
 
             uint fetchU32(int idx32) {
                 vec4 t = texelFetch(u_VoxelTree, ivec2(idx32 & 2047, idx32 >> 11), 0);
@@ -61,6 +69,28 @@ public final class VoxelRayShaderProgram {
             uvec2 fetchNode(int index) {
                 int base = index << 1;
                 return uvec2(fetchU32(base), fetchU32(base + 1));
+            }
+
+            uint fetchSubU32(int idx32) {
+                vec4 t = texelFetch(u_SubVoxelGrid, ivec2(idx32 & 2047, idx32 >> 11), 0);
+                uvec4 b = uvec4(t * 255.0 + 0.5);
+                return b.r | (b.g << 8u) | (b.b << 16u) | (b.a << 24u);
+            }
+
+            bool isSubVoxelOccupied(ivec3 microCell) {
+                ivec3 blk = microCell >> 2;
+                ivec3 rel = blk - u_SubGridMin;
+                if (rel.x < 0 || rel.x >= 32 || rel.y < 0 || rel.y >= 20 || rel.z < 0 || rel.z >= 32) {
+                    return false;
+                }
+                int bIdx = (rel.y * 32 + rel.z) * 32 + rel.x;
+                int base = bIdx << 1;
+                uvec2 mask = uvec2(fetchSubU32(base), fetchSubU32(base + 1));
+                if (mask.x == 0u && mask.y == 0u) return false;
+                ivec3 sub = microCell & 3;
+                int bit = (sub.y << 4) | (sub.z << 2) | sub.x;
+                return (bit < 32) ? (((mask.x >> uint(bit)) & 1u) != 0u)
+                                  : (((mask.y >> uint(bit - 32)) & 1u) != 0u);
             }
 
             bool testBit64(uvec2 mask, int bit) {
@@ -192,6 +222,47 @@ public final class VoxelRayShaderProgram {
                     vec3 rayPos = worldPos + normal * 0.07 + dir * 0.07;
                     vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
 
+                    // [VERY EXPERIMENTAL] Near-field 4x4x4 micro-voxel DDA (0.25-block resolution!)
+                    // Marches through sub-block collision voxels (fences, stairs, slabs, walls, doors)
+                    // before handing off to the coarse 1-block 64-tree DDA for distant terrain.
+                    bool hitMicro = false;
+                    if (u_EnableSubBlockVoxels == 1) {
+                        vec3 mPos = (worldPos + normal * 0.03 + dir * 0.03) * 4.0;
+                        ivec3 mStart = ivec3(floor((worldPos - normal * 0.02) * 4.0));
+                        ivec3 mCell = ivec3(floor(mPos));
+                        ivec3 mStep = ivec3(sign(dir));
+                        vec3 mNext = vec3(mCell + max(mStep, ivec3(0)));
+                        vec3 mTMax = (mNext - mPos) * invDir;
+                        vec3 mTDelta = abs(invDir);
+                        ivec3 mMin = u_SubGridMin * 4;
+                        ivec3 mMax = (u_SubGridMin + ivec3(32, 20, 32)) * 4;
+
+                        for (int mi = 0; mi < 36; mi++) {
+                            if (any(lessThan(mCell, mMin)) || any(greaterThanEqual(mCell, mMax))) {
+                                break;
+                            }
+                            if ((mi > 0 || mCell != mStart) && isSubVoxelOccupied(mCell)) {
+                                shadowVal = 0.0;
+                                hitMicro = true;
+                                break;
+                            }
+                            if (mTMax.x < mTMax.y && mTMax.x < mTMax.z) {
+                                mCell.x += mStep.x;
+                                mTMax.x += mTDelta.x;
+                            } else if (mTMax.y < mTMax.z) {
+                                mCell.y += mStep.y;
+                                mTMax.y += mTDelta.y;
+                            } else {
+                                mCell.z += mStep.z;
+                                mTMax.z += mTDelta.z;
+                            }
+                        }
+                        if (!hitMicro) {
+                            // Continue coarse block DDA from where micro-DDA left off!
+                            rayPos = vec3(mCell) * 0.25 + vec3(0.125);
+                        }
+                    }
+
                     ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
 
                     ivec3 cell = ivec3(floor(rayPos));
@@ -200,7 +271,7 @@ public final class VoxelRayShaderProgram {
                     vec3 tMax = (nextBoundary - rayPos) * invDir;
                     vec3 tDelta = abs(invDir);
 
-                    for (int i = 0; i < u_MaxSteps; i++) {
+                    for (int i = 0; !hitMicro && i < u_MaxSteps; i++) {
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
                             break;
                         }
@@ -240,9 +311,47 @@ public final class VoxelRayShaderProgram {
                         }
                     }
                 }
-                // r = shadow, g = surfaceType (1.0 = solid block, 0.6 = thin foliage/grass, 0.0 = sky/hand), b = depth, a = upwardNormal
+                // If /debug ray lock is active, only apply shadows inside the locked 2nd camera's frustum!
+                float debugViz = 0.0;
+                if (u_RayLockActive == 1) {
+                    vec4 lc = u_LockedProjView * vec4(worldPos - u_LockedCamPos, 1.0);
+                    bool inLock = (lc.w > 0.05)
+                        && (abs(lc.x) <= lc.w)
+                        && (abs(lc.y) <= lc.w)
+                        && (lc.z >= -lc.w && lc.z <= lc.w);
+                    if (!inLock) {
+                        shadowVal = 1.0;
+                    } else {
+                        vec2 lndc = abs(lc.xy / lc.w);
+                        if (max(lndc.x, lndc.y) > 0.96) {
+                            debugViz = 0.85; // Cyan frustum border of locked camera
+                        }
+                    }
+                }
+
+                // Debug Voxelization Overlay: show 1x1 64-tree voxel cells & 4x4x4 micro-voxel cells in world space!
+                if (u_DebugVoxelView == 1) {
+                    ivec3 curBlk = ivec3(floor(worldPos - normal * 0.03));
+                    bool occ = isVoxelOccupied(curBlk);
+                    vec3 f1 = fract(worldPos);
+                    float edge1 = min(min(min(f1.x, 1.0 - f1.x), min(f1.y, 1.0 - f1.y)), min(f1.z, 1.0 - f1.z));
+                    if (occ) {
+                        debugViz = (edge1 < 0.06) ? 1.0 : 0.45;
+                    }
+                    if (u_EnableSubBlockVoxels == 1) {
+                        ivec3 curMicro = ivec3(floor((worldPos - normal * 0.02) * 4.0));
+                        if (isSubVoxelOccupied(curMicro)) {
+                            vec3 f4 = fract(worldPos * 4.0);
+                            float edge4 = min(min(min(f4.x, 1.0 - f4.x), min(f4.y, 1.0 - f4.y)), min(f4.z, 1.0 - f4.z));
+                            debugViz = (edge4 < 0.12) ? 0.95 : 0.65;
+                        }
+                    }
+                }
+
+                // r = shadow, g = surfaceType (1.0 = solid, 0.6 = thin foliage, 0.0 = sky/hand), b = depth,
+                // a = upwardNormal (normal mode) OR debugViz (when debug voxel/raylock active)
                 float surfMask = isThinFoliage ? 0.6 : 1.0;
-                float upMask = isThinFoliage ? 0.0 : clamp(normal.y, 0.0, 1.0);
+                float upMask = (u_DebugVoxelView == 1 || u_RayLockActive == 1) ? debugViz : (isThinFoliage ? 0.0 : clamp(normal.y, 0.0, 1.0));
                 outShadow = vec4(shadowVal, surfMask, clamp(depth, 0.0, 1.0), upMask);
             }
             """;
@@ -312,6 +421,7 @@ public final class VoxelRayShaderProgram {
             uniform int u_EnableSubtleDof;
             uniform int u_EnableVignette;
             uniform int u_EnableAces;
+            uniform int u_DebugOverlayMode;
 
             uniform float u_Exposure;
             uniform float u_Contrast;
@@ -469,11 +579,45 @@ public final class VoxelRayShaderProgram {
                     color *= clamp(vig, 0.72, 1.0);
                 }
 
+                // Debug Voxelization / Locked Frustum visual overlay
+                if (u_DebugOverlayMode == 1 && centerMask.g > 0.5 && centerMask.a > 0.05) {
+                    vec3 voxCol = (centerMask.a > 0.90) ? vec3(0.15, 1.0, 0.85)
+                                : (centerMask.a > 0.75) ? vec3(0.10, 0.90, 1.0)
+                                : (centerMask.a > 0.55) ? vec3(1.0, 0.35, 0.85)
+                                : vec3(0.10, 0.75, 0.45);
+                    color = mix(color, voxCol, (centerMask.a > 0.80) ? 0.72 : 0.32);
+                }
+
                 fragColor = vec4(clamp(color, 0.0, 1.0), scene.a);
             }
             """;
 
+
+    private static final String DEBUG_LINE_VERT = """
+            #version 330 core
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec3 aColor;
+            uniform mat4 u_ProjView;
+            out vec3 vColor;
+            void main() {
+                vColor = aColor;
+                gl_Position = u_ProjView * vec4(aPos, 1.0);
+            }
+            """;
+
+    private static final String DEBUG_LINE_FRAG = """
+            #version 330 core
+            in vec3 vColor;
+            out vec4 fragColor;
+            void main() {
+                fragColor = vec4(vColor, 1.0);
+            }
+            """;
+
     private int emptyVao = 0;
+    private int lineVao = 0;
+    private int lineVbo = 0;
+    private int lineProgram = 0;
     private int quadVbo = 0;
     private int rayProgram = 0;
     private int adaptProgram = 0;
@@ -518,6 +662,22 @@ public final class VoxelRayShaderProgram {
         }
         if (compositeProgram == 0) {
             compositeProgram = linkProgram(FULLSCREEN_VERT, COMPOSITE_GRADE_FRAG);
+        }
+        if (lineProgram == 0) {
+            lineProgram = linkProgram(DEBUG_LINE_VERT, DEBUG_LINE_FRAG);
+        }
+        if (lineVao == 0) {
+            lineVao = GL30.glGenVertexArrays();
+            lineVbo = GL15.glGenBuffers();
+            GL30.glBindVertexArray(lineVao);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, lineVbo);
+            GL15.glBufferData(GL15.GL_ARRAY_BUFFER, 512L * 6L * 4L, GL15.GL_DYNAMIC_DRAW);
+            GL20.glEnableVertexAttribArray(0);
+            GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, 24, 0L);
+            GL20.glEnableVertexAttribArray(1);
+            GL20.glVertexAttribPointer(1, 3, GL11.GL_FLOAT, false, 24, 12L);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+            GL30.glBindVertexArray(0);
         }
 
         if (adaptFbo[0] == 0) {
@@ -591,6 +751,9 @@ public final class VoxelRayShaderProgram {
     public int getRayProgram() { return rayProgram; }
     public int getAdaptProgram() { return adaptProgram; }
     public int getCompositeProgram() { return compositeProgram; }
+    public int getLineProgram() { return lineProgram; }
+    public int getLineVao() { return lineVao; }
+    public int getLineVbo() { return lineVbo; }
     public int getShadowFbo() { return shadowFbo; }
     public int getShadowTex() { return shadowTex; }
     public int getSceneCopyFbo() { return sceneCopyFbo; }
@@ -647,6 +810,9 @@ public final class VoxelRayShaderProgram {
         if (rayProgram != 0) { GL20.glDeleteProgram(rayProgram); rayProgram = 0; }
         if (adaptProgram != 0) { GL20.glDeleteProgram(adaptProgram); adaptProgram = 0; }
         if (compositeProgram != 0) { GL20.glDeleteProgram(compositeProgram); compositeProgram = 0; }
+        if (lineProgram != 0) { GL20.glDeleteProgram(lineProgram); lineProgram = 0; }
+        if (lineVao != 0) { GL30.glDeleteVertexArrays(lineVao); lineVao = 0; }
+        if (lineVbo != 0) { GL15.glDeleteBuffers(lineVbo); lineVbo = 0; }
         if (shadowFbo != 0) { GL30.glDeleteFramebuffers(shadowFbo); shadowFbo = 0; }
         if (shadowTex != 0) { GL11.glDeleteTextures(shadowTex); shadowTex = 0; }
         if (sceneCopyFbo != 0) { GL30.glDeleteFramebuffers(sceneCopyFbo); sceneCopyFbo = 0; }
