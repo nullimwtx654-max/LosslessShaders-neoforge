@@ -111,6 +111,8 @@ public final class VoxelRayRenderer {
             return;
         }
         TREE_BUILDER.update(level, mc.player.chunkPosition().x, mc.player.chunkPosition().z);
+        BlockPos lookPos = (mc.hitResult instanceof BlockHitResult bhr) ? bhr.getBlockPos() : null;
+        TREE_BUILDER.refreshNearbyLive(level, mc.player.chunkPosition().x, mc.player.getBlockY(), mc.player.chunkPosition().z, lookPos);
         if (VoxelRayConfig.CLIENT.enableSubBlockVoxels.get()) {
             SUB_VOXEL_BUILDER.update(level, mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ());
         }

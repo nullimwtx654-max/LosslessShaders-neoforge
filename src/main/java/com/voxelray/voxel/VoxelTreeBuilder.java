@@ -50,6 +50,7 @@ public final class VoxelTreeBuilder {
     private int glTextureId = 0;
     private int allocatedTexHeight = 0;
     private boolean gpuDirty = true;
+    private int liveRefreshCursor = 0;
 
     public void update(ClientLevel level, int playerChunkX, int playerChunkZ) {
         int radius = VoxelRayConfig.CLIENT.voxelChunkRadius.get();
@@ -137,6 +138,62 @@ public final class VoxelTreeBuilder {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Continuously refreshes nearby chunk sections on the client so newly placed or broken blocks
+     * immediately update sun shadows, dynamic light shadows, and colored light (singleplayer & multiplayer!).
+     * Only marks gpuDirty when a section's voxel bitmasks actually change.
+     */
+    public void refreshNearbyLive(ClientLevel level, int playerChunkX, int playerBlockY, int playerChunkZ, BlockPos lookPos) {
+        if (gridDiameter == 0) return;
+
+        // 1. Instant refresh of the section at the player's crosshair / interaction block (and player feet)
+        if (lookPos != null) {
+            rebuildSectionIfChanged(level, lookPos.getX() >> 4, (lookPos.getY() >> 4) - MIN_SECTION_Y, lookPos.getZ() >> 4);
+        }
+        int playerSy = (playerBlockY >> 4) - MIN_SECTION_Y;
+        rebuildSectionIfChanged(level, playerChunkX, playerSy, playerChunkZ);
+
+        // 2. Rolling refresh over 5x5 chunks x 5 vertical sections around player (125 sections, 6/tick = full refresh every ~1s)
+        final int hSpan = 5;
+        final int vSpan = 5;
+        final int total = hSpan * hSpan * vSpan;
+        for (int k = 0; k < 6; k++) {
+            int slot = liveRefreshCursor % total;
+            liveRefreshCursor = (liveRefreshCursor + 1) % total;
+            int dx = (slot % hSpan) - 2;
+            int dz = ((slot / hSpan) % hSpan) - 2;
+            int dy = (slot / (hSpan * hSpan)) - 2;
+            rebuildSectionIfChanged(level, playerChunkX + dx, playerSy + dy, playerChunkZ + dz);
+        }
+    }
+
+    private void rebuildSectionIfChanged(ClientLevel level, int cx, int sy, int cz) {
+        if (sy < 0 || sy >= SECTION_HEIGHT) return;
+        int cxOff = cx - (originChunkX - chunkRadius);
+        int czOff = cz - (originChunkZ - chunkRadius);
+        if (cxOff < 0 || cxOff >= gridDiameter || czOff < 0 || czOff >= gridDiameter) return;
+
+        int idx = sectionIndex(cxOff, sy, czOff);
+        if (!sectionBuilt[idx]) return;
+
+        LevelChunk chunk = (LevelChunk) level.getChunk(cx, cz, ChunkStatus.FULL, false);
+        if (chunk == null) return;
+        LevelChunkSection[] sections = chunk.getSections();
+        int chunkSecIdx = (MIN_SECTION_Y + sy) - level.getMinSection();
+        if (chunkSecIdx < 0 || chunkSecIdx >= sections.length) return;
+
+        long oldCoarse = (sectionCoarse[idx] != null) ? sectionCoarse[idx][0] : 0L;
+        long[] oldLeaves = sectionLeaves[idx];
+
+        buildSection(idx, sections[chunkSecIdx]);
+
+        long newCoarse = (sectionCoarse[idx] != null) ? sectionCoarse[idx][0] : 0L;
+        long[] newLeaves = sectionLeaves[idx];
+        if (oldCoarse != newCoarse || !Arrays.equals(oldLeaves, newLeaves)) {
+            gpuDirty = true;
         }
     }
 
