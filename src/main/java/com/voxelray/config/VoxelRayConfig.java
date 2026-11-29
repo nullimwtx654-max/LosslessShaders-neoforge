@@ -212,7 +212,7 @@ public final class VoxelRayConfig {
             builder.push("color_tuning");
             shadowStrength = builder
                     .comment("Non-stackable shadow darkening strength (default 0.44 = 44%).")
-                    .defineInRange("shadowStrength", 0.44, 0.0, 0.85);
+                    .defineInRange("shadowStrength", 0.36, 0.0, 0.85);
             dynamicTintIntensity = builder
                     .comment("Intensity of dynamic biome + weather + time-of-day atmospheric tinting (0.0 to 1.5).")
                     .defineInRange("dynamicTintIntensity", 1.0, 0.0, 1.5);
@@ -223,7 +223,7 @@ public final class VoxelRayConfig {
                     .comment("Overall ambient brightness multiplier (0.50 = 50% darker, 1.00 = default, 1.80 = 180% brighter).")
                     .defineInRange("ambientBrightness", 1.00, 0.50, 1.80);
             exposure = builder.defineInRange("exposure", 1.05, 0.5, 2.0);
-            contrast = builder.defineInRange("contrast", 1.09, 0.7, 1.5);
+            contrast = builder.defineInRange("contrast", 1.04, 0.7, 1.5);
             saturation = builder.defineInRange("saturation", 1.16, 0.5, 1.6);
             vibrance = builder.defineInRange("vibrance", 0.28, 0.0, 0.8);
             builder.pop();

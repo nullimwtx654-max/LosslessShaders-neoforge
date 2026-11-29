@@ -230,36 +230,41 @@ public final class VoxelRayShaderProgram {
                         vec3 mPos = (worldPos + normal * 0.03 + dir * 0.03) * 4.0;
                         ivec3 mStart = ivec3(floor((worldPos - normal * 0.02) * 4.0));
                         ivec3 mCell = ivec3(floor(mPos));
-                        ivec3 mStep = ivec3(sign(dir));
-                        vec3 mNext = vec3(mCell + max(mStep, ivec3(0)));
-                        vec3 mTMax = (mNext - mPos) * invDir;
-                        vec3 mTDelta = abs(invDir);
                         ivec3 mMin = u_SubGridMin * 4;
                         ivec3 mMax = (u_SubGridMin + ivec3(32, 20, 32)) * 4;
+                        bool startedInMicro = all(greaterThanEqual(mCell, mMin)) && all(lessThan(mCell, mMax));
 
-                        for (int mi = 0; mi < 64; mi++) {
-                            if (any(lessThan(mCell, mMin)) || any(greaterThanEqual(mCell, mMax))) {
-                                break;
+                        if (startedInMicro) {
+                            ivec3 mStep = ivec3(sign(dir));
+                            vec3 mNext = vec3(mCell + max(mStep, ivec3(0)));
+                            vec3 mTMax = (mNext - mPos) * invDir;
+                            vec3 mTDelta = abs(invDir);
+
+                            for (int mi = 0; mi < 96; mi++) {
+                                if (any(lessThan(mCell, mMin)) || any(greaterThanEqual(mCell, mMax))) {
+                                    break;
+                                }
+                                if ((mi > 0 || mCell != mStart) && isSubVoxelOccupied(mCell)) {
+                                    shadowVal = 0.0;
+                                    hitMicro = true;
+                                    break;
+                                }
+                                if (mTMax.x < mTMax.y && mTMax.x < mTMax.z) {
+                                    mCell.x += mStep.x;
+                                    mTMax.x += mTDelta.x;
+                                } else if (mTMax.y < mTMax.z) {
+                                    mCell.y += mStep.y;
+                                    mTMax.y += mTDelta.y;
+                                } else {
+                                    mCell.z += mStep.z;
+                                    mTMax.z += mTDelta.z;
+                                }
                             }
-                            if ((mi > 0 || mCell != mStart) && isSubVoxelOccupied(mCell)) {
-                                shadowVal = 0.0;
-                                hitMicro = true;
-                                break;
+                            if (!hitMicro) {
+                                // Only advance coarse ray origin if we actually traversed the micro-voxel window!
+                                rayPos = vec3(mCell) * 0.25 + vec3(0.125);
+                                startCell = ivec3(floor(rayPos));
                             }
-                            if (mTMax.x < mTMax.y && mTMax.x < mTMax.z) {
-                                mCell.x += mStep.x;
-                                mTMax.x += mTDelta.x;
-                            } else if (mTMax.y < mTMax.z) {
-                                mCell.y += mStep.y;
-                                mTMax.y += mTDelta.y;
-                            } else {
-                                mCell.z += mStep.z;
-                                mTMax.z += mTDelta.z;
-                            }
-                        }
-                        if (!hitMicro) {
-                            // Continue coarse block DDA from where micro-DDA left off!
-                            rayPos = vec3(mCell) * 0.25 + vec3(0.125);
                         }
                     }
 
@@ -275,10 +280,7 @@ public final class VoxelRayShaderProgram {
                         if (any(lessThan(cell, u_GridMinBlock)) || any(greaterThanEqual(cell, gridMaxBlock))) {
                             break;
                         }
-                        bool inMicroWin = (u_EnableSubBlockVoxels == 1)
-                            && all(greaterThanEqual(cell, u_SubGridMin))
-                            && all(lessThan(cell, u_SubGridMin + ivec3(32, 20, 32)));
-                        if (!inMicroWin && (i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
+                        if ((i > 0 || cell != startCell) && isVoxelOccupied(cell)) {
                             shadowVal = 0.0;
                             break;
                         }
@@ -354,7 +356,7 @@ public final class VoxelRayShaderProgram {
                 // r = shadow, g = surfaceType (1.0 = solid, 0.6 = thin foliage, 0.0 = sky/hand), b = depth,
                 // a = upwardNormal (normal mode) OR debugViz (when debug voxel/raylock active)
                 float surfMask = isThinFoliage ? 0.6 : 1.0;
-                float linDist = clamp(camDist / 192.0, 0.0, 1.0);
+                float linDist = clamp(camDist / 160.0, 0.0, 1.0);
                 float upMask = (u_DebugVoxelView == 1 || u_RayLockActive == 1) ? debugViz : (isThinFoliage ? 0.0 : clamp(normal.y, 0.0, 1.0));
                 outShadow = vec4(shadowVal, surfMask, linDist, upMask);
             }
@@ -412,6 +414,7 @@ public final class VoxelRayShaderProgram {
             uniform vec3 u_DynamicLitTint;
             uniform vec3 u_DynamicShadowTint;
             uniform vec3 u_DynamicHazeColor;
+            uniform vec3 u_SkyFogColor;
             uniform vec2 u_SunScreenPos;
             uniform float u_SunVisible;
 
@@ -444,7 +447,7 @@ public final class VoxelRayShaderProgram {
                 vec3 color = scene.rgb;
 
                 // Linear distance in blocks (stored in centerMask.b as camDist / 192.0 -> zero 8-bit banding!)
-                float worldDist = centerMask.b * 192.0;
+                float worldDist = centerMask.b * 160.0;
 
                 // Optional subtle distant horizon DOF softening (only beyond 64 blocks)
                 if (u_EnableSubtleDof == 1 && centerMask.g > 0.85 && worldDist > 64.0) {
@@ -480,10 +483,10 @@ public final class VoxelRayShaderProgram {
                     for (int i = 0; i < 4; i++) {
                         vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
                         vec4 m = texture(u_ShadowMask, suv);
-                        float mDist = m.b * 192.0;
+                        float mDist = m.b * 160.0;
                         float dd = worldDist - mDist; // positive when neighbor is closer (occluding corner)
-                        if (dd > 0.25 && dd < 2.5 && m.g > 0.85) {
-                            aoSum += (dd / 2.5);
+                        if (dd > 0.95 && dd < 3.0 && m.g > 0.85 && (dd > 1.45 || abs(centerMask.a - m.a) > 0.15)) {
+                            aoSum += ((dd - 0.95) / 2.05);
                         }
                         float w = m.g * exp(-abs(dd) * 0.45);
                         sumS += m.r * w;
@@ -501,7 +504,7 @@ public final class VoxelRayShaderProgram {
                             for (int dx = -1; dx <= 1; dx++) {
                                 vec2 buv = clamp(vUv + vec2(float(dx), float(dy)) * u_ShadowTexelSize * 1.25, vec2(0.001), vec2(0.999));
                                 vec4 bm = texture(u_ShadowMask, buv);
-                                float bDist = bm.b * 192.0;
+                                float bDist = bm.b * 160.0;
                                 float gw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
                                 float dw = bm.g * exp(-abs(worldDist - bDist) * 0.45) * gw;
                                 bSumS += bm.r * dw;
@@ -572,7 +575,7 @@ public final class VoxelRayShaderProgram {
                 color = max((color - 0.5) * u_Contrast + 0.5, vec3(0.0));
 
                 if (u_EnableAces == 1) {
-                    color = mix(color, acesFilmic(color * 1.12), 0.42);
+                    color = mix(color, acesFilmic(color * 1.08), 0.28);
                 }
 
                 float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
@@ -581,16 +584,16 @@ public final class VoxelRayShaderProgram {
                 float satAmount = clamp(u_Saturation + u_Vibrance * (1.0 - (maxC - minC)), 0.90, 1.50);
                 color = mix(vec3(luma), color, satAmount);
 
-                // Clean linear Distance Fog (ON by default at 7 chunks = 112 blocks) + subtle far haze
+                // Sky-matched linear Distance Fog (blends into Minecraft's live sky/fog color, zero cutout wall!)
                 if (centerMask.g > 0.5) {
                     if (u_EnableDistanceFog == 1) {
-                        float fogStart = u_FogDistanceBlocks * 0.55;
+                        float fogStart = u_FogDistanceBlocks * 0.60;
                         float fogEnd = u_FogDistanceBlocks;
                         float fogAmt = smoothstep(fogStart, fogEnd, worldDist);
-                        color = mix(color, u_DynamicHazeColor, fogAmt * 0.92);
+                        color = mix(color, u_SkyFogColor, fogAmt);
                     } else if (u_EnableAtmoHaze == 1) {
-                        float hazeAmt = smoothstep(64.0, 170.0, worldDist) * (0.20 + u_RainLevel * 0.20);
-                        color = mix(color, u_DynamicHazeColor, hazeAmt);
+                        float hazeAmt = smoothstep(72.0, 155.0, worldDist) * (0.20 + u_RainLevel * 0.20);
+                        color = mix(color, u_SkyFogColor, hazeAmt);
                     }
                 }
 

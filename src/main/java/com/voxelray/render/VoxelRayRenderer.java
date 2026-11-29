@@ -2,6 +2,7 @@ package com.voxelray.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.voxelray.config.VoxelRayConfig;
@@ -273,9 +274,9 @@ public final class VoxelRayRenderer {
     private static void updateDynamicAtmosphere(ClientLevel level, BlockPos pos, float sunY, float rainLevel, float thunderLevel) {
         float tintStrength = VoxelRayConfig.CLIENT.dynamicTintIntensity.get().floatValue();
 
-        // 1. Base biome palette
-        float bLitR = 1.02f, bLitG = 1.01f, bLitB = 0.98f;
-        float bShdR = 0.90f, bShdG = 0.93f, bShdB = 0.99f;
+        // 1. Base biome palette (cool sky-bounce fill in shadows so terrain never looks muddy grey)
+        float bLitR = 1.03f, bLitG = 1.01f, bLitB = 0.97f;
+        float bShdR = 0.88f, bShdG = 0.94f, bShdB = 1.05f;
         float bHazeR = 0.72f, bHazeG = 0.84f, bHazeB = 0.97f;
 
         String dimNs = level.dimension().location().getNamespace();
@@ -402,6 +403,8 @@ public final class VoxelRayRenderer {
         int downscale = VoxelRayConfig.CLIENT.downscaleFactor.get();
         SHADERS.ensureInitialized(width, height, downscale);
         int voxelTexId = TREE_BUILDER.uploadIfDirty();
+        boolean subVoxelsOn = VoxelRayConfig.CLIENT.enableSubBlockVoxels.get() && SUB_VOXEL_BUILDER.isReady();
+        int subTexId = subVoxelsOn ? SUB_VOXEL_BUILDER.uploadIfDirty() : 0;
 
         int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
@@ -499,10 +502,8 @@ public final class VoxelRayRenderer {
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, voxelTexId);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_VoxelTree"), 1);
 
-        boolean subVoxelsOn = VoxelRayConfig.CLIENT.enableSubBlockVoxels.get() && SUB_VOXEL_BUILDER.isReady();
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EnableSubBlockVoxels"), subVoxelsOn ? 1 : 0);
         if (subVoxelsOn) {
-            int subTexId = SUB_VOXEL_BUILDER.uploadIfDirty();
             GL13.glActiveTexture(GL13.GL_TEXTURE2);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, subTexId);
             GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_SubVoxelGrid"), 2);
@@ -603,7 +604,9 @@ public final class VoxelRayRenderer {
         GL30.glBindVertexArray(SHADERS.getEmptyVao());
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
 
-        // Unbind depth & voxel textures before adapt/composite passes
+        // Unbind depth, voxel, and sub-voxel textures before adapt/composite passes
+        GL13.glActiveTexture(GL13.GL_TEXTURE2);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
@@ -665,6 +668,11 @@ public final class VoxelRayRenderer {
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicLitTint"), curLitR, curLitG, curLitB);
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicShadowTint"), curShdR, curShdG, curShdB);
         GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_DynamicHazeColor"), curHazeR, curHazeG, curHazeB);
+        float[] mcFog = RenderSystem.getShaderFogColor();
+        float skyFogR = (mcFog != null && mcFog.length >= 3) ? mcFog[0] : curHazeR;
+        float skyFogG = (mcFog != null && mcFog.length >= 3) ? mcFog[1] : curHazeG;
+        float skyFogB = (mcFog != null && mcFog.length >= 3) ? mcFog[2] : curHazeB;
+        GL20.glUniform3f(GL20.glGetUniformLocation(compProg, "u_SkyFogColor"), skyFogR, skyFogG, skyFogB);
         GL20.glUniform2f(GL20.glGetUniformLocation(compProg, "u_SunScreenPos"), sunScreenX, sunScreenY);
         GL20.glUniform1f(GL20.glGetUniformLocation(compProg, "u_SunVisible"), sunVisible);
 
