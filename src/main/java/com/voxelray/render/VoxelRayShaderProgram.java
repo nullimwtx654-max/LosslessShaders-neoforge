@@ -551,15 +551,14 @@ public final class VoxelRayShaderProgram {
                 // Pull ray origin strictly into OPEN AIR toward camera!
                 // If Mali/OpenLTW depth quantization dips worldPos into the solid floor (y=63), nudge out along -viewDir
                 // until guaranteed in open air — completely eliminates horizontal sawtooth floor-clipping stripes!
-                vec3 safeOrigin = worldPos - viewDir * (0.08 + camDist * 0.003);
-                for (int n = 0; n < 5; n++) {
+                vec3 safeOrigin = worldPos - viewDir * (0.06 + camDist * 0.002);
+                for (int n = 0; n < 4; n++) {
                     if (!isVoxelOccupied(ivec3(floor(safeOrigin)))) break;
-                    safeOrigin -= viewDir * 0.28;
+                    safeOrigin -= viewDir * 0.22;
                 }
-                // If standing right above a solid floor, keep a small vertical clearance so nearly-horizontal torch rays never graze the floor
                 ivec3 origCell = ivec3(floor(safeOrigin));
-                if (isVoxelOccupied(origCell - ivec3(0, 1, 0)) && fract(safeOrigin.y) < 0.18) {
-                    safeOrigin.y = floor(safeOrigin.y) + 0.18;
+                if (isVoxelOccupied(origCell - ivec3(0, 1, 0)) && fract(safeOrigin.y) < 0.16) {
+                    safeOrigin.y = floor(safeOrigin.y) + 0.16;
                 }
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
 
@@ -585,7 +584,7 @@ public final class VoxelRayShaderProgram {
                     if (dist >= lRad || dist < 0.05) continue;
 
                     float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
-                    float falloff = atten * atten;
+                    float falloff = pow(atten, 1.85);
                     rawStrength += falloff;
 
                     vec3 lDir = toL / dist;
@@ -745,9 +744,11 @@ public final class VoxelRayShaderProgram {
                 vec3 viewDir = worldRel.xyz / max(camDist, 1e-4);
                 vec3 worldPos = worldRel.xyz + u_CameraPos;
 
-                ivec3 surfaceBlockA = ivec3(floor(worldPos + viewDir * 0.06));
-                ivec3 surfaceBlockB = ivec3(floor(worldPos - viewDir * 0.06));
-                if (fetchColoredGlass(surfaceBlockA).a > 0.25 || fetchColoredGlass(surfaceBlockB).a > 0.25) {
+                // Never tint front or back faces of transparent glass blocks with their own emitted light!
+                if (fetchColoredGlass(ivec3(floor(worldPos + viewDir * 0.05))).a > 0.25 ||
+                    fetchColoredGlass(ivec3(floor(worldPos - viewDir * 0.05))).a > 0.25 ||
+                    fetchColoredGlass(ivec3(floor(worldPos + viewDir * 0.16))).a > 0.25 ||
+                    fetchColoredGlass(ivec3(floor(worldPos - viewDir * 0.16))).a > 0.25) {
                     outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
                     return;
                 }
@@ -785,7 +786,9 @@ public final class VoxelRayShaderProgram {
                     if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
                         if (s > 0) break;
                     } else {
-                        if (cell != origCell && tCur > 0.06 && isVoxelOccupied(cell)) {
+                        // Because safeOrigin is guaranteed in open air (origCell), ANY occupied voxel along the ray
+                        // (including the block's own body when viewed from its back side!) immediately blocks the light!
+                        if (cell != origCell && isVoxelOccupied(cell)) {
                             colorCount = 0.0;
                             break;
                         }
@@ -815,7 +818,8 @@ public final class VoxelRayShaderProgram {
 
                 if (colorCount > 0.5) {
                     vec3 avgCol = colorSum / colorCount;
-                    vec3 finalTint = mix(vec3(1.0), avgCol * 1.16, 0.78) * 0.86;
+                    // 30% softer, more natural stained-glass tint intensity
+                    vec3 finalTint = mix(vec3(1.0), avgCol * 1.10, 0.54) * 0.88;
                     outColoredSun = vec4(clamp(finalTint, 0.0, 1.0), 1.0);
                 } else {
                     outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
@@ -988,8 +992,8 @@ public final class VoxelRayShaderProgram {
                     vec3 shaded = color * u_DynamicShadowTint * (1.0 - effStrength);
                     float sunBoost = mix(1.0, u_SunlitBrightness, u_DayFactor * (1.0 - u_RainLevel * 0.7));
                     vec3 lit = color * u_DynamicLitTint * sunBoost;
-                    if (u_HasColoredSun == 1 && u_DayFactor > 0.05) {
-                        // Depth-aware 4-tap bilateral upsampling so colored light stays crisp & never makes weird far shapes!
+                    if (u_HasColoredSun == 1 && u_DayFactor > 0.05 && texture(u_ColoredSunTex, vUv).a > 0.01) {
+                        // Depth-aware 4-tap bilateral upsampling (gated on center tap so ground tint never bleeds onto glass backsides!)
                         vec3 csAcc = vec3(0.0);
                         float csA = 0.0;
                         float csW = 0.0;
@@ -1032,20 +1036,14 @@ public final class VoxelRayShaderProgram {
                         color += (bAcc * (1.0 / 6.6)) * u_DynamicLitTint * (0.24 * litBloomGate);
                     }
 
-                    // [BETA] Clean raytraced Dynamic Light:
-                    // Cancels vanilla flat light ONLY on pixels actually occluded behind walls/blocks (dlSample.a),
-                    // and adds crisp stackable colored light on unobstructed pixels (zero dark boxes, zero ghost light!).
+                    // [BETA] Clean, natural raytraced Dynamic Light (no artificial pitch-black shadow override, balanced torch brightness!)
                     if (u_EnableDynamicLights == 1) {
                         vec4 dlSample = texture(u_DynLightTex, vUv);
-                        vec3 dynLight = dlSample.rgb * 1.82;
-                        float occluded = dlSample.a;
+                        vec3 dynLight = min(dlSample.rgb * 1.15, vec3(1.15));
                         float sunInView = u_DayFactor * adaptEnable;
                         float sunInViewDim = mix(1.0, 0.16, sunInView);
                         float pixelSunDim = mix(1.0, 0.35, litMask * u_DayFactor);
-                        float shadowCancel = occluded * (1.0 - sunInView * 0.88) * (1.0 - litMask * u_DayFactor * 0.88);
-                        vec3 baseScene = color;
-                        color = mix(color, color * 0.14, shadowCancel);
-                        color += (baseScene * 1.05 + vec3(0.10)) * dynLight * (sunInViewDim * pixelSunDim);
+                        color += (color * 0.42 + vec3(0.035)) * dynLight * (sunInViewDim * pixelSunDim);
                     }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces

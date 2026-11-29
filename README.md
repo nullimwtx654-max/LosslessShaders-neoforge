@@ -4,7 +4,7 @@ use version 1.0.7 or 1.0.12
 
 Standalone native 1/9th-resolution, 64-tree ray-traced shadows, sub-voxel detail, and ACES color grading for NeoForge on Minecraft 1.21.1. Compatible with Sodium.
 
-Source in this repo is currently **1.0.28** (live block updates for shadows and colored light).
+Source in this repo is currently **1.0.29** (softer glass tint, natural torch light).
 
 ## Install
 
