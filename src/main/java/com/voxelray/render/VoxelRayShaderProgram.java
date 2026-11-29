@@ -249,7 +249,9 @@ public final class VoxelRayShaderProgram {
                 } else {
                     ivec3 startCell = ivec3(floor(worldPos - normal * 0.04));
                     vec3 rayPos = worldPos + normal * 0.07 + dir * 0.07;
-                    vec3 invDir = 1.0 / mix(dir, vec3(1e-5), lessThan(abs(dir), vec3(1e-5)));
+                    ivec3 stepSign = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
+                    vec3 safeDir = mix(dir, vec3(stepSign) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
+                    vec3 invDir = 1.0 / safeDir;
 
                     // [VERY EXPERIMENTAL] Near-field 4x4x4 micro-voxel DDA (0.25-block resolution!)
                     // Marches through sub-block collision voxels (fences, stairs, slabs, walls, doors)
@@ -264,7 +266,7 @@ public final class VoxelRayShaderProgram {
                         bool startedInMicro = all(greaterThanEqual(mCell, mMin)) && all(lessThan(mCell, mMax));
 
                         if (startedInMicro) {
-                            ivec3 mStep = ivec3(sign(dir));
+                            ivec3 mStep = stepSign;
                             vec3 mNext = vec3(mCell + max(mStep, ivec3(0)));
                             vec3 mTMax = (mNext - mPos) * invDir;
                             vec3 mTDelta = abs(invDir);
@@ -300,7 +302,7 @@ public final class VoxelRayShaderProgram {
                     ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
 
                     ivec3 cell = ivec3(floor(rayPos));
-                    ivec3 stepDir = ivec3(sign(dir));
+                    ivec3 stepDir = stepSign;
                     vec3 nextBoundary = vec3(cell + max(stepDir, ivec3(0)));
                     vec3 tMax = (nextBoundary - rayPos) * invDir;
                     vec3 tDelta = abs(invDir);
@@ -506,9 +508,21 @@ public final class VoxelRayShaderProgram {
                     float lumaProtect = mix(0.28, 1.0, smoothstep(0.06, 0.34, origLuma));
                     float effStrength = clamp(u_ShadowStrength * adaptEnable * weatherShadowMult * distFade * lumaProtect, 0.0, 0.65);
 
-                    vec2 offsets[4] = vec2[4](
-                        vec2(-0.5, -0.5), vec2(0.5, -0.5),
-                        vec2(-0.5,  0.5), vec2(0.5,  0.5)
+                    // True bilinear-weighted bilateral upsampling (crisp block shadows at distance, zero blobs!)
+                    vec2 sCoord = vUv / u_ShadowTexelSize - 0.5;
+                    vec2 f = clamp(fract(sCoord), 0.0, 1.0);
+                    vec2 baseUv = (floor(sCoord) + 0.5) * u_ShadowTexelSize;
+                    vec2 taps[4] = vec2[4](
+                        baseUv,
+                        baseUv + vec2(u_ShadowTexelSize.x, 0.0),
+                        baseUv + vec2(0.0, u_ShadowTexelSize.y),
+                        baseUv + u_ShadowTexelSize
+                    );
+                    float bWeights[4] = float[4](
+                        (1.0 - f.x) * (1.0 - f.y),
+                        f.x * (1.0 - f.y),
+                        (1.0 - f.x) * f.y,
+                        f.x * f.y
                     );
                     float sumW = 0.0;
                     float sumS = 0.0;
@@ -516,7 +530,7 @@ public final class VoxelRayShaderProgram {
                     float maxS = 0.0;
                     float aoSum = 0.0;
                     for (int i = 0; i < 4; i++) {
-                        vec2 suv = clamp(vUv + offsets[i] * u_ShadowTexelSize, vec2(0.001), vec2(0.999));
+                        vec2 suv = clamp(taps[i], vec2(0.001), vec2(0.999));
                         vec4 m = texture(u_ShadowMask, suv);
                         if (m.g < 0.5) continue;
                         float mDist = m.b * 160.0;
@@ -524,7 +538,7 @@ public final class VoxelRayShaderProgram {
                         if (dd > 1.05 && dd < 3.0 && m.g > 0.85 && (dd > 1.55 || abs(centerMask.a - m.a) > 0.15)) {
                             aoSum += ((dd - 1.05) / 1.95);
                         }
-                        float w = m.g * exp(-abs(dd) * 0.75);
+                        float w = bWeights[i] * m.g * exp(-abs(dd) * 0.90);
                         sumS += m.r * w;
                         sumW += w;
                         minS = min(minS, m.r);

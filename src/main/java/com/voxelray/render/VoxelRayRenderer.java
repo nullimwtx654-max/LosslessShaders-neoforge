@@ -431,6 +431,8 @@ public final class VoxelRayRenderer {
         GL11.glDepthMask(false);
 
         float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(true);
+        Matrix4f projView = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
+        Matrix4f invProjView = new Matrix4f(projView).invert();
 
 
         int copyProg = SHADERS.getCopyProgram();
@@ -479,8 +481,7 @@ public final class VoxelRayRenderer {
         float sunDirY = sunY / sunLen;
         float sunDirZ = sunZ / sunLen;
 
-        Matrix4f projView = new Matrix4f(event.getProjectionMatrix()).mul(event.getModelViewMatrix());
-        Matrix4f invProjView = new Matrix4f(projView).invert();
+
 
         if (pendingRayLockCapture) {
             lockedCamPos = camPos;
