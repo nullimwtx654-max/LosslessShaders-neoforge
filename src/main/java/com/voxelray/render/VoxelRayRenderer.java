@@ -469,8 +469,9 @@ public final class VoxelRayRenderer {
         int voxelTexId = TREE_BUILDER.uploadIfDirty();
         boolean subVoxelsOn = VoxelRayConfig.CLIENT.enableSubBlockVoxels.get() && SUB_VOXEL_BUILDER.isReady();
         int subTexId = subVoxelsOn ? SUB_VOXEL_BUILDER.uploadIfDirty() : 0;
+        boolean glassGridReady = VoxelRayConfig.CLIENT.enableColoredLight.get() && COLORED_GLASS_BUILDER.hasAnyGlassBlocks();
         boolean coloredLightReady = VoxelRayConfig.CLIENT.enableColoredLight.get() && COLORED_GLASS_BUILDER.hasAnyColoredBlocks();
-        int coloredGlassTexId = coloredLightReady ? COLORED_GLASS_BUILDER.uploadIfDirty() : 0;
+        int coloredGlassTexId = glassGridReady ? COLORED_GLASS_BUILDER.uploadIfDirty() : 0;
 
         int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
         int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
@@ -613,6 +614,14 @@ public final class VoxelRayRenderer {
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_IsNight"), (dayFactor <= 0.01f) ? 1 : 0);
         GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_EarlyRayStop"),
                 VoxelRayConfig.CLIENT.earlyRayStop.get() ? 1 : 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_HasRayGlassGrid"), glassGridReady ? 1 : 0);
+        if (glassGridReady) {
+            GL13.glActiveTexture(GL13.GL_TEXTURE3);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, coloredGlassTexId);
+            GL20.glUniform1i(GL20.glGetUniformLocation(rayProg, "u_RayGlassGrid"), 3);
+            GL20.glUniform3i(GL20.glGetUniformLocation(rayProg, "u_RayGlassMin"),
+                    COLORED_GLASS_BUILDER.getMinX(), COLORED_GLASS_BUILDER.getMinY(), COLORED_GLASS_BUILDER.getMinZ());
+        }
 
         // Experimental: Posed 3D model targeted rays (Player &/or nearby Entities)
         boolean playerRays = VoxelRayConfig.CLIENT.enablePlayerTargetedRays.get();

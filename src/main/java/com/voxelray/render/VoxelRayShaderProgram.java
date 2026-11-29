@@ -47,6 +47,9 @@ public final class VoxelRayShaderProgram {
             uniform float u_FogDistanceBlocks;
             uniform int u_IsNight;
             uniform int u_EarlyRayStop;
+            uniform sampler2D u_RayGlassGrid;
+            uniform int u_HasRayGlassGrid;
+            uniform ivec3 u_RayGlassMin;
 
             // Experimental: Sun-targeted 3D posed model parts (oriented boxes: center, halfExtents, yawCos/yawSin/pitchSin/pitchCos)
             uniform int u_ModelPartCount;
@@ -120,6 +123,16 @@ public final class VoxelRayShaderProgram {
                 int hiBit = bit - 32;
                 uint m = (hiBit == 32) ? 0xFFFFFFFFu : ((1u << uint(hiBit)) - 1u);
                 return low + popcount32(mask.y & m);
+            }
+
+            vec4 fetchRayGlass(ivec3 worldBlock) {
+                if (u_HasRayGlassGrid == 0) return vec4(0.0);
+                ivec3 rel = worldBlock - u_RayGlassMin;
+                if (rel.x < 0 || rel.x >= 64 || rel.y < 0 || rel.y >= 32 || rel.z < 0 || rel.z >= 64) {
+                    return vec4(0.0);
+                }
+                int idx = (rel.y * 64 + rel.z) * 64 + rel.x;
+                return texelFetch(u_RayGlassGrid, ivec2(idx & 2047, idx >> 11), 0);
             }
 
             bool isVoxelOccupied(ivec3 worldBlock) {
@@ -238,17 +251,23 @@ public final class VoxelRayShaderProgram {
 
                 // Ray state: 1.0 = unobstructed sunlight, 0.0 = attenuated/shadowed (non-stackable)
                 // Thin non-block foliage (grass/ferns/vines) skips back-face cutoff so cross-quads never turn dark/blurry
+                ivec3 selfBlock = ivec3(floor(worldPos - normal * 0.04));
+                bool isSelfGlass = (u_HasRayGlassGrid == 1) && (fetchRayGlass(selfBlock).a > 0.25);
+
                 float shadowVal = 1.0;
                 if (u_IsNight == 1) {
                     // Nighttime: no sun, skip sun shadow tracing completely!
                     shadowVal = 1.0;
-                } else if (!isThinFoliage && ndotl <= 0.04) {
+                } else if (!isThinFoliage && !isSelfGlass && ndotl <= 0.04) {
                     shadowVal = 0.0;
                 } else {
                     float distBias = 0.06 + camDist * 0.002;
-                    ivec3 startCell = ivec3(floor(worldPos - normal * (0.04 + camDist * 0.001)));
+                    ivec3 startCell = selfBlock;
                     vec3 origRayPos = worldPos + normal * 0.025 + dir * 0.015;
-                    vec3 rayPos = worldPos + normal * distBias + dir * distBias;
+                    // For glass / colored transparent blocks, trace from block center toward sun so ALL sides are lit when sunlit!
+                    vec3 rayPos = isSelfGlass
+                        ? (vec3(selfBlock) + vec3(0.5) + dir * 0.65)
+                        : (worldPos + normal * distBias + dir * distBias);
                     ivec3 stepSign = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(dir, vec3(stepSign) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
                     vec3 invDir = 1.0 / safeDir;
@@ -491,18 +510,26 @@ public final class VoxelRayShaderProgram {
 
                 vec3 dpdx = dFdx(worldPos);
                 vec3 dpdy = dFdy(worldPos);
-                vec3 normal = vec3(0.0, 1.0, 0.0);
+                vec3 snapN = vec3(0.0, 1.0, 0.0);
                 vec3 rawN = cross(dpdx, dpdy);
                 float nLen = length(rawN);
                 if (nLen > 1e-5) {
-                    normal = rawN / nLen;
-                    if (dot(normal, -worldRel.xyz) < 0.0) normal = -normal;
+                    vec3 n = rawN / nLen;
+                    if (dot(n, -worldRel.xyz) < 0.0) n = -n;
+                    // Snap to dominant cardinal axis so Mali 2x2 quad dFdy jitter NEVER creates horizontal stripes!
+                    vec3 an = abs(n);
+                    if (an.y >= an.x && an.y >= an.z) {
+                        snapN = vec3(0.0, (n.y >= 0.0) ? 1.0 : -1.0, 0.0);
+                    } else if (an.x >= an.z) {
+                        snapN = vec3((n.x >= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
+                    } else {
+                        snapN = vec3(0.0, 0.0, (n.z >= 0.0) ? 1.0 : -1.0);
+                    }
                 }
 
                 float camDist = length(worldRel.xyz);
-                float lBias = 0.08 + camDist * 0.003;
                 ivec3 gridMaxBlock = u_GridMinBlock + ivec3(u_GridDiameter * 16, u_SectionHeight * 16, u_GridDiameter * 16);
-                ivec3 startCell = ivec3(floor(worldPos - normal * (0.05 + camDist * 0.0015)));
+                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.06));
                 vec3 totalLight = vec3(0.0);
 
                 for (int li = 0; li < u_DynLightCount; li++) {
@@ -513,11 +540,11 @@ public final class VoxelRayShaderProgram {
                     if (dist >= lRad || dist < 0.01) continue;
 
                     vec3 lDir = toL / dist;
-                    float ndl = dot(normal, lDir);
+                    float ndl = dot(snapN, lDir);
 
-                    // Send a 64-tree voxel ray from this pixel toward the light source (distance-scaled bias = zero stripes!)
+                    // Clean cardinal-offset ray start (never grazes floor/wall -> zero horizontal stripes!)
                     ivec3 lightCell = ivec3(floor(lPos));
-                    vec3 rPos = worldPos + normal * lBias + lDir * lBias;
+                    vec3 rPos = worldPos + snapN * 0.14 + lDir * 0.12;
                     ivec3 cell = ivec3(floor(rPos));
                     ivec3 stepDir = ivec3(greaterThanEqual(lDir, vec3(0.0))) * 2 - 1;
                     vec3 safeDir = mix(lDir, vec3(stepDir) * 1e-5, lessThan(abs(lDir), vec3(1e-5)));
@@ -553,8 +580,8 @@ public final class VoxelRayShaderProgram {
 
                     if (vis > 0.01) {
                         float atten = clamp(1.0 - dist / lRad, 0.0, 1.0);
-                        float wrapFacing = 0.35 + 0.65 * clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
-                        float bright = atten * atten * wrapFacing * vis;
+                        float wrapFacing = 0.60 + 0.40 * max(ndl, 0.0);
+                        float bright = pow(atten, 1.45) * wrapFacing * vis;
                         totalLight += u_DynLightCol[li] * bright;
                     }
                 }
@@ -672,10 +699,34 @@ public final class VoxelRayShaderProgram {
                     dir = normalize(u_SunDir);
                 }
 
+                vec3 dpdx = dFdx(worldPos);
+                vec3 dpdy = dFdy(worldPos);
+                vec3 snapN = vec3(0.0, 1.0, 0.0);
+                vec3 rawN = cross(dpdx, dpdy);
+                float nLen = length(rawN);
+                if (nLen > 1e-5) {
+                    vec3 n = rawN / nLen;
+                    if (dot(n, -worldRel.xyz) < 0.0) n = -n;
+                    vec3 an = abs(n);
+                    if (an.y >= an.x && an.y >= an.z) {
+                        snapN = vec3(0.0, (n.y >= 0.0) ? 1.0 : -1.0, 0.0);
+                    } else if (an.x >= an.z) {
+                        snapN = vec3((n.x >= 0.0) ? 1.0 : -1.0, 0.0, 0.0);
+                    } else {
+                        snapN = vec3(0.0, 0.0, (n.z >= 0.0) ? 1.0 : -1.0);
+                    }
+                }
+
+                ivec3 startCell = ivec3(floor(worldPos - snapN * 0.05));
+                // Do not tint a colored glass block itself (its own block texture already has its color!)
+                if (fetchColoredGlass(startCell).a > 0.25) {
+                    outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
+                    return;
+                }
+
                 float camDist = length(worldRel.xyz);
-                float bias = 0.06 + camDist * 0.002;
-                vec3 rPos = worldPos + dir * bias;
-                ivec3 startCell = ivec3(floor(worldPos - dir * 0.03));
+                float bias = 0.08 + camDist * 0.002;
+                vec3 rPos = worldPos + snapN * bias + dir * bias;
                 ivec3 cell = ivec3(floor(rPos));
                 ivec3 stepDir = ivec3(greaterThanEqual(dir, vec3(0.0))) * 2 - 1;
                 vec3 safeDir = mix(dir, vec3(stepDir) * 1e-5, lessThan(abs(dir), vec3(1e-5)));
@@ -684,25 +735,27 @@ public final class VoxelRayShaderProgram {
                 vec3 tDelta = abs(invDir);
 
                 ivec3 cMax = u_ColoredMin + ivec3(64, 32, 64);
-                vec3 sunTint = vec3(1.0);
-                float dim = 1.0;
-                bool hitColored = false;
+                vec3 colorSum = vec3(0.0);
+                float colorCount = 0.0;
+                vec3 lastCol = vec3(-1.0);
 
-                for (int s = 0; s < 48; s++) {
+                for (int s = 0; s < 56; s++) {
                     if (any(lessThan(cell, u_ColoredMin)) || any(greaterThanEqual(cell, cMax))) {
                         if (s > 0) break;
-                    } else if (s > 0 || cell != startCell) {
+                    } else if (s > 0 && cell != startCell) {
                         if (isVoxelOccupied(cell)) {
-                            // Solid block blocks sunlight completely
-                            hitColored = false;
+                            colorCount = 0.0;
                             break;
                         }
                         vec4 cg = fetchColoredGlass(cell);
-                        if (cg.a > 0.5) {
-                            // Tint sunlight to this colored transparent block and dim it slightly!
-                            sunTint *= mix(vec3(1.0), cg.rgb * 1.18, 0.80);
-                            dim *= 0.86;
-                            hitColored = true;
+                        // Only colored transparent blocks (A > 0.75); normal clear glass (A ~ 0.5) is ignored!
+                        if (cg.a > 0.75) {
+                            // Never stack identical colors — ONLY mix when a different color is hit!
+                            if (colorCount < 0.5 || length(cg.rgb - lastCol) > 0.12) {
+                                colorSum += cg.rgb;
+                                colorCount += 1.0;
+                                lastCol = cg.rgb;
+                            }
                         }
                     }
                     if (tMax.x < tMax.y && tMax.x < tMax.z) {
@@ -717,8 +770,11 @@ public final class VoxelRayShaderProgram {
                     }
                 }
 
-                if (hitColored) {
-                    outColoredSun = vec4(clamp(sunTint * dim, 0.0, 1.0), 1.0);
+                if (colorCount > 0.5) {
+                    vec3 avgCol = colorSum / colorCount;
+                    // Single slight dim (0.86) regardless of glass thickness — never stacks darker!
+                    vec3 finalTint = mix(vec3(1.0), avgCol * 1.16, 0.78) * 0.86;
+                    outColoredSun = vec4(clamp(finalTint, 0.0, 1.0), 1.0);
                 } else {
                     outColoredSun = vec4(1.0, 1.0, 1.0, 0.0);
                 }
@@ -919,7 +975,7 @@ public final class VoxelRayShaderProgram {
                         vec3 dynLight = texture(u_DynLightTex, vUv).rgb * 2.0;
                         float sunInViewDim = mix(1.0, 0.16, u_DayFactor * adaptEnable);
                         float pixelSunDim = mix(1.0, 0.42, litMask * u_DayFactor);
-                        color += (color * 0.72 + vec3(0.055)) * dynLight * (sunInViewDim * pixelSunDim);
+                        color += (color * 0.85 + vec3(0.14)) * dynLight * (sunInViewDim * pixelSunDim);
                     }
 
                     // Fancy: Rain wetness specular sheen on upward-facing ground surfaces

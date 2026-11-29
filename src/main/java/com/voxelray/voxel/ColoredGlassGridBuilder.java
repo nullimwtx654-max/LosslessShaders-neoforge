@@ -39,6 +39,7 @@ public final class ColoredGlassGridBuilder {
     private int minY = Integer.MIN_VALUE;
     private int minZ = Integer.MIN_VALUE;
     private boolean hasAnyColored = false;
+    private boolean hasAnyGlass = false;
 
     private int glTextureId = 0;
     private boolean allocated = false;
@@ -66,7 +67,8 @@ public final class ColoredGlassGridBuilder {
         minY = targetMinY;
         minZ = targetMinZ;
 
-        boolean foundAny = false;
+        boolean foundColored = false;
+        boolean foundGlass = false;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         int idx = 0;
         for (int dy = 0; dy < SIZE_Y; dy++) {
@@ -78,13 +80,18 @@ public final class ColoredGlassGridBuilder {
                     BlockState state = level.getBlockState(pos);
                     int rgba = getColoredTransparentRgba(state);
                     packedColors[idx++] = rgba;
-                    if (rgba != 0) {
-                        foundAny = true;
+                    int a = (rgba >>> 24) & 0xFF;
+                    if (a >= 200) {
+                        foundColored = true;
+                        foundGlass = true;
+                    } else if (a >= 64) {
+                        foundGlass = true;
                     }
                 }
             }
         }
-        hasAnyColored = foundAny;
+        hasAnyColored = foundColored;
+        hasAnyGlass = foundGlass;
         dirty = true;
     }
 
@@ -95,9 +102,9 @@ public final class ColoredGlassGridBuilder {
     private static int getColoredTransparentRgba(BlockState state) {
         if (state.isAir()) return 0;
         Block block = state.getBlock();
-        // Explicitly ignore normal clear glass & panes
+        // Mark normal clear glass & panes with A = 128 (ignored for color tinting, but lit on all sides when sunlit!)
         if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) {
-            return 0;
+            return (255) | (255 << 8) | (255 << 16) | (128 << 24);
         }
         if (block instanceof BeaconBeamBlock bbb) {
             int argb = bbb.getColor().getTextureDiffuseColor();
@@ -198,6 +205,7 @@ public final class ColoredGlassGridBuilder {
     public int getMinY() { return minY; }
     public int getMinZ() { return minZ; }
     public boolean hasAnyColoredBlocks() { return hasAnyColored && minX != Integer.MIN_VALUE; }
+    public boolean hasAnyGlassBlocks() { return hasAnyGlass && minX != Integer.MIN_VALUE; }
 
     public void destroy() {
         if (glTextureId != 0) {
